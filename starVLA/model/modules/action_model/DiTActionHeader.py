@@ -216,6 +216,8 @@ def get_action_model(model_typ="DiT-B", config=None):
     action_horizon = int(action_model_cfg.action_horizon)
     past_action_window_size = 0
     future_action_window_size = action_horizon - 1
+    diffusion_steps = int(action_model_cfg.get("diffusion_steps", 100))
+    noise_schedule = action_model_cfg.get("noise_schedule", "squaredcos_cap_v2")
 
     return ActionModel(
         model_type=model_type,  # Model type, e.g., 'DiT-B'
@@ -223,4 +225,6 @@ def get_action_model(model_typ="DiT-B", config=None):
         in_channels=action_dim,  # Input channel size
         future_action_window_size=future_action_window_size,  # Future action window size
         past_action_window_size=past_action_window_size,  # Past action window size
+        diffusion_steps=diffusion_steps,
+        noise_schedule=noise_schedule,
     )
