@@ -21,6 +21,22 @@ from starVLA.training.trainer_utils import initialize_overwatch
 
 logger = initialize_overwatch(__name__)
 _FRAMEWORKS_IMPORTED = False
+_FRAMEWORK_MODULE_ALIASES = {
+    "Qwen35DiT": "starVLA.model.framework.VLM4A.Qwen35DiT",
+    "Qwen3.5-DiT": "starVLA.model.framework.VLM4A.Qwen35DiT",
+}
+
+
+def _import_framework_module_for_id(framework_id: str) -> None:
+    """Import the module that registers a known framework id.
+
+    This keeps single-framework training from importing every optional
+    framework and failing on unrelated extras such as diffusers/world-model
+    dependencies.
+    """
+    module_path = _FRAMEWORK_MODULE_ALIASES.get(framework_id)
+    if module_path is not None:
+        importlib.import_module(module_path)
 
 
 def _auto_import_framework_modules() -> None:
@@ -59,9 +75,11 @@ def build_framework(cfg): # The single entry point for building different model 
     if not hasattr(cfg, "framework") or not hasattr(cfg.framework, "name"):
         raise ValueError("Missing `cfg.framework.name`. The framework API now only accepts `framework.name`.")
 
-    _auto_import_framework_modules()
-
     framework_id = cfg.framework.name
+    _import_framework_module_for_id(framework_id)
+    if framework_id not in FRAMEWORK_REGISTRY._registry:
+        _auto_import_framework_modules()
+
     if framework_id not in FRAMEWORK_REGISTRY._registry:
         available = sorted(FRAMEWORK_REGISTRY._registry.keys())
         raise NotImplementedError(
@@ -266,4 +284,3 @@ class baseframework(PreTrainedModel):
         # **ensure model is on GPU**
         FrameworkModel = FrameworkModel
         return FrameworkModel
-
