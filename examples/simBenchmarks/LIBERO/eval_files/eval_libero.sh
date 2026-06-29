@@ -26,12 +26,23 @@ export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM_VALUE}"
 
 FOLDER_NAME="$(echo "${CKPT}" | awk -F'/' '{print $(NF-2)"_"$(NF-1)"_"$NF}')"
 MODEL_ROOT="$(echo "${CKPT}" | awk -F'/checkpoints/' '{print $1}')"
-VIDEO_OUT_PATH="${MODEL_ROOT}/results/${TASK_SUITE_NAME}/${FOLDER_NAME}"
+RESULT_ROOT="${MODEL_ROOT}/results/${TASK_SUITE_NAME}/${FOLDER_NAME}"
+EVAL_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+VIDEO_OUT_PATH="${RESULT_ROOT}/eval_${EVAL_TIMESTAMP}"
+LOG_PATH="${VIDEO_OUT_PATH}/eval.log"
 
+mkdir -p "${VIDEO_OUT_PATH}"
+
+echo "Writing LIBERO eval log to ${LOG_PATH}"
+set +e
 "${LIBERO_PYTHON}" ./examples/simBenchmarks/LIBERO/eval_files/eval_libero.py \
   --args.pretrained-path "${CKPT}" \
   --args.host "${HOST}" \
   --args.port "${PORT}" \
   --args.task-suite-name "${TASK_SUITE_NAME}" \
   --args.num-trials-per-task "${NUM_TRIALS_PER_TASK}" \
-  --args.video-out-path "${VIDEO_OUT_PATH}"
+  --args.video-out-path "${VIDEO_OUT_PATH}" 2>&1 | tee "${LOG_PATH}"
+EVAL_STATUS="${PIPESTATUS[0]}"
+set -e
+
+exit "${EVAL_STATUS}"
