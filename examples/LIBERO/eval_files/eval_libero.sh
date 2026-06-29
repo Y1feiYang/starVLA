@@ -9,6 +9,10 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-6694}"
 TASK_SUITE_NAME="${TASK_SUITE_NAME:-libero_goal}"
 NUM_TRIALS_PER_TASK="${NUM_TRIALS_PER_TASK:-50}"
+NUM_STEPS_WAIT="${NUM_STEPS_WAIT:-10}"
+MAX_TASKS="${MAX_TASKS:--1}"
+SEED="${SEED:-7}"
+UNNORM_KEY="${UNNORM_KEY:-}"
 MUJOCO_GL_VALUE="${MUJOCO_GL_VALUE:-egl}"
 PYOPENGL_PLATFORM_VALUE="${PYOPENGL_PLATFORM_VALUE:-egl}"
 
@@ -33,15 +37,37 @@ LOG_PATH="${VIDEO_OUT_PATH}/eval.log"
 
 mkdir -p "${VIDEO_OUT_PATH}"
 
-echo "Writing LIBERO eval log to ${LOG_PATH}"
+eval_args=(
+  --args.pretrained-path "${CKPT}"
+  --args.host "${HOST}"
+  --args.port "${PORT}"
+  --args.task-suite-name "${TASK_SUITE_NAME}"
+  --args.num-trials-per-task "${NUM_TRIALS_PER_TASK}"
+  --args.num-steps-wait "${NUM_STEPS_WAIT}"
+  --args.max-tasks "${MAX_TASKS}"
+  --args.seed "${SEED}"
+  --args.video-out-path "${VIDEO_OUT_PATH}"
+)
+
+if [[ -n "${UNNORM_KEY}" ]]; then
+  eval_args+=(--args.unnorm-key "${UNNORM_KEY}")
+fi
+
+if [[ -n "${EVAL_ARGS:-}" ]]; then
+  read -r -a eval_overrides_array <<< "${EVAL_ARGS}"
+  eval_args+=("${eval_overrides_array[@]}")
+fi
+eval_args+=("$@")
+
+{
+  echo "Writing LIBERO eval log to ${LOG_PATH}"
+  echo "Reproduce with:"
+  printf '%q ' "${LIBERO_PYTHON}" ./examples/LIBERO/eval_files/eval_libero.py "${eval_args[@]}"
+  printf '\n\n'
+} | tee "${LOG_PATH}"
+
 set +e
-"${LIBERO_PYTHON}" ./examples/LIBERO/eval_files/eval_libero.py \
-  --args.pretrained-path "${CKPT}" \
-  --args.host "${HOST}" \
-  --args.port "${PORT}" \
-  --args.task-suite-name "${TASK_SUITE_NAME}" \
-  --args.num-trials-per-task "${NUM_TRIALS_PER_TASK}" \
-  --args.video-out-path "${VIDEO_OUT_PATH}" 2>&1 | tee "${LOG_PATH}"
+"${LIBERO_PYTHON}" ./examples/LIBERO/eval_files/eval_libero.py "${eval_args[@]}" 2>&1 | tee -a "${LOG_PATH}"
 EVAL_STATUS="${PIPESTATUS[0]}"
 set -e
 
