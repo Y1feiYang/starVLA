@@ -5,6 +5,7 @@ import math
 import os
 import pathlib
 import time
+from collections import defaultdict
 
 import imageio
 import numpy as np
@@ -25,6 +26,27 @@ def _binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
     v = float(arr[0])
     bin_val = 1.0 - 2.0 * (v > 0.5)
     return np.asarray([bin_val], dtype=np.float32)
+
+
+def _format_goal_predicate(state) -> str:
+    return "(" + " ".join(str(x) for x in state) + ")"
+
+
+def _get_goal_predicate_results(env) -> list[dict]:
+    """Evaluate each BDDL goal predicate with LIBERO's own predicate evaluator."""
+    libero_env = getattr(env, "env", env)
+    goal_state = getattr(libero_env, "parsed_problem", {}).get("goal_state", [])
+    results = []
+    for goal_idx, state in enumerate(goal_state):
+        success = bool(libero_env._eval_predicate(state))
+        results.append(
+            {
+                "goal_idx": goal_idx,
+                "predicate": _format_goal_predicate(state),
+                "success": success,
+            }
+        )
+    return results
 
 
 @dataclasses.dataclass
@@ -100,6 +122,9 @@ def eval_libero(args: Args) -> None:
 
     # Start evaluation
     total_episodes, total_successes = 0, 0
+    subtask_jsonl_path = pathlib.Path(args.video_out_path) / "subtask_success_by_trial.jsonl"
+    subtask_jsonl_path.write_text("", encoding="utf-8")
+    total_subtask_stats = defaultdict(lambda: {"successes": 0, "episodes": 0})
     for task_id in tqdm.tqdm(range(n_eval_tasks)):
         # Get task
         task = task_suite.get_task(task_id)
@@ -112,6 +137,7 @@ def eval_libero(args: Args) -> None:
 
         # Start episodes
         task_episodes, task_successes = 0, 0
+        task_subtask_stats = defaultdict(lambda: {"successes": 0, "episodes": 0})
         for episode_idx in tqdm.tqdm(range(args.num_trials_per_task)):
             logging.info(f"\nTask: {task_description}")
 
@@ -211,6 +237,35 @@ def eval_libero(args: Args) -> None:
 
             task_episodes += 1
             total_episodes += 1
+            subtask_results = _get_goal_predicate_results(env)
+            subtask_success_rate = (
+                sum(result["success"] for result in subtask_results) / len(subtask_results)
+                if subtask_results
+                else float(done)
+            )
+            for result in subtask_results:
+                key = f"task_{task_id}/{result['predicate']}"
+                task_subtask_stats[result["predicate"]]["successes"] += int(result["success"])
+                task_subtask_stats[result["predicate"]]["episodes"] += 1
+                total_subtask_stats[key]["successes"] += int(result["success"])
+                total_subtask_stats[key]["episodes"] += 1
+
+            with subtask_jsonl_path.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "task_suite": args.task_suite_name,
+                            "task_id": task_id,
+                            "task_description": task_description,
+                            "episode_idx": episode_idx,
+                            "episode_success": bool(done),
+                            "subtask_success_rate": subtask_success_rate,
+                            "subtasks": subtask_results,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
 
             # Save a replay video of the episode
             suffix = "success" if done else "failure"
@@ -227,15 +282,30 @@ def eval_libero(args: Args) -> None:
             # print(pathlib.Path(args.video_out_path) / f"rollout_{task_segment}_episode{episode_idx}_{suffix}.mp4")
             # Log current results
             logging.info(f"Success: {done}")
+            logging.info(f"Subtask success rate: {subtask_success_rate:.3f}")
+            for result in subtask_results:
+                logging.info(f"  {result['predicate']}: {result['success']}")
             logging.info(f"# episodes completed so far: {total_episodes}")
             logging.info(f"# successes: {total_successes} ({total_successes / total_episodes * 100:.1f}%)")
 
         # Log final results
         logging.info(f"Current task success rate: {float(task_successes) / float(task_episodes)}")
+        for predicate, stats in sorted(task_subtask_stats.items()):
+            logging.info(
+                f"Current task subtask success rate [{predicate}]: "
+                f"{stats['successes'] / stats['episodes']:.3f} "
+                f"({stats['successes']}/{stats['episodes']})"
+            )
         logging.info(f"Current total success rate: {float(total_successes) / float(total_episodes)}")
 
     logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
     logging.info(f"Total episodes: {total_episodes}")
+    for key, stats in sorted(total_subtask_stats.items()):
+        logging.info(
+            f"Total subtask success rate [{key}]: "
+            f"{stats['successes'] / stats['episodes']:.3f} ({stats['successes']}/{stats['episodes']})"
+        )
+    logging.info(f"Subtask trial details saved to: {subtask_jsonl_path}")
 
 
 def _get_libero_env(task, resolution, seed):
