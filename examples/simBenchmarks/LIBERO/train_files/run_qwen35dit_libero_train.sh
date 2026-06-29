@@ -31,29 +31,35 @@ eval_interval="${eval_interval:-100}"
 starvla_env="${starvla_env:-/media/liang/12T/shared/conda_envs/basic_env}"
 accelerate_bin="${accelerate_bin:-${starvla_env}/bin/accelerate}"
 
-output_dir="${run_root_dir}/${run_id}"
-mkdir -p "${output_dir}"
-cp "$0" "${output_dir}/"
-
 num_processes="${NUM_PROCESSES:-3}"
+
+train_args=(
+  --config_yaml "${config_yaml}"
+  --framework.name "${Framework_name}"
+  --framework.qwenvl.base_vlm "${base_vlm}"
+  --datasets.vla_data.data_root_dir "${libero_data_root}"
+  --datasets.vla_data.data_mix "${data_mix}"
+  --datasets.vla_data.per_device_batch_size "${per_device_batch_size}"
+  --datasets.vla_data.video_backend "${video_backend}"
+  --trainer.freeze_modules "${freeze_module_list}"
+  --trainer.max_train_steps "${max_train_steps}"
+  --trainer.save_interval "${save_interval}"
+  --trainer.logging_frequency "${logging_frequency}"
+  --trainer.eval_interval "${eval_interval}"
+  --run_root_dir "${run_root_dir}"
+  --run_id "${run_id}"
+  --wandb_project "${wandb_project}"
+  --wandb_entity "${wandb_entity}"
+)
+
+if [[ -n "${TRAIN_OVERRIDES:-}" ]]; then
+  read -r -a train_overrides_array <<< "${TRAIN_OVERRIDES}"
+  train_args+=("${train_overrides_array[@]}")
+fi
+train_args+=("$@")
 
 "${accelerate_bin}" launch \
   --config_file starVLA/config/deepseeds/deepspeed_zero2.yaml \
   --num_processes "${num_processes}" \
   starVLA/training/train_starvla.py \
-  --config_yaml "${config_yaml}" \
-  --framework.name "${Framework_name}" \
-  --framework.qwenvl.base_vlm "${base_vlm}" \
-  --datasets.vla_data.data_root_dir "${libero_data_root}" \
-  --datasets.vla_data.data_mix "${data_mix}" \
-  --datasets.vla_data.per_device_batch_size "${per_device_batch_size}" \
-  --datasets.vla_data.video_backend "${video_backend}" \
-  --trainer.freeze_modules "${freeze_module_list}" \
-  --trainer.max_train_steps "${max_train_steps}" \
-  --trainer.save_interval "${save_interval}" \
-  --trainer.logging_frequency "${logging_frequency}" \
-  --trainer.eval_interval "${eval_interval}" \
-  --run_root_dir "${run_root_dir}" \
-  --run_id "${run_id}" \
-  --wandb_project "${wandb_project}" \
-  --wandb_entity "${wandb_entity}"
+  "${train_args[@]}"
