@@ -31,10 +31,6 @@ eval_interval="${eval_interval:-100}"
 starvla_env="${starvla_env:-/media/liang/12T/shared/conda_envs/basic_env}"
 accelerate_bin="${accelerate_bin:-${starvla_env}/bin/accelerate}"
 
-output_dir="${run_root_dir}/${run_id}"
-mkdir -p "${output_dir}"
-cp "$0" "${output_dir}/"
-
 num_processes="${NUM_PROCESSES:-3}"
 
 train_args=(
