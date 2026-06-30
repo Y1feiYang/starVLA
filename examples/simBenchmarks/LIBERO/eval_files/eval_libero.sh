@@ -13,6 +13,8 @@ NUM_STEPS_WAIT="${NUM_STEPS_WAIT:-10}"
 MAX_TASKS="${MAX_TASKS:--1}"
 SEED="${SEED:-7}"
 UNNORM_KEY="${UNNORM_KEY:-}"
+EVAL_ROOT_DIR="${EVAL_ROOT_DIR:-results/Evals}"
+EVAL_RUN_NAME="${EVAL_RUN_NAME:-}"
 MUJOCO_GL_VALUE="${MUJOCO_GL_VALUE:-egl}"
 PYOPENGL_PLATFORM_VALUE="${PYOPENGL_PLATFORM_VALUE:-egl}"
 
@@ -28,9 +30,31 @@ export PYTHONPATH="${PYTHONPATH:-}:${LIBERO_HOME}:${STARVLA_DIR}"
 export MUJOCO_GL="${MUJOCO_GL_VALUE}"
 export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM_VALUE}"
 
-FOLDER_NAME="$(echo "${CKPT}" | awk -F'/' '{print $(NF-2)"_"$(NF-1)"_"$NF}')"
-MODEL_ROOT="$(echo "${CKPT}" | awk -F'/checkpoints/' '{print $1}')"
-RESULT_ROOT="${MODEL_ROOT}/results/${TASK_SUITE_NAME}/${FOLDER_NAME}"
+safe_segment() {
+  local value="$1"
+  value="${value//\//__}"
+  value="${value// /_}"
+  value="${value//./_}"
+  printf '%s' "${value}"
+}
+
+CKPT_PATH_NO_FILE="$(dirname "${CKPT}")"
+CKPT_NAME="$(basename "${CKPT}")"
+CKPT_STEM="${CKPT_NAME%.*}"
+if [[ "$(basename "${CKPT_PATH_NO_FILE}")" == "checkpoints" ]]; then
+  RUN_DIR="$(dirname "${CKPT_PATH_NO_FILE}")"
+  RUN_NAME="$(basename "${RUN_DIR}")"
+  RUN_GROUP="$(basename "$(dirname "${RUN_DIR}")")"
+  if [[ -n "${RUN_GROUP}" && "${RUN_GROUP}" != "Checkpoints" && "${RUN_GROUP}" != "results" && "${RUN_GROUP}" != "." ]]; then
+    RUN_NAME="${RUN_GROUP}/${RUN_NAME}"
+  fi
+else
+  RUN_NAME="$(basename "${CKPT_PATH_NO_FILE}")"
+fi
+if [[ -n "${EVAL_RUN_NAME}" ]]; then
+  RUN_NAME="${EVAL_RUN_NAME}"
+fi
+RESULT_ROOT="${EVAL_ROOT_DIR}/${TASK_SUITE_NAME}/$(safe_segment "${RUN_NAME}")/$(safe_segment "${CKPT_STEM}")/standard"
 EVAL_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 VIDEO_OUT_PATH="${RESULT_ROOT}/eval_${EVAL_TIMESTAMP}"
 LOG_PATH="${VIDEO_OUT_PATH}/eval.log"
