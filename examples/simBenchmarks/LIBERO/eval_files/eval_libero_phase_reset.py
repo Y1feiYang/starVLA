@@ -23,7 +23,7 @@ LIBERO_ENV_RESOLUTION = 256
 DEFAULT_FIRST_GOAL_INDEX = {
     3: 1,  # bowl in drawer -> evaluate drawer close
     4: 0,  # white mug on left plate -> evaluate yellow mug
-    8: 0,  # first moka pot on stove -> evaluate remaining moka pot
+    8: 1,  # moka_pot_2 on stove -> evaluate remaining moka_pot_1
 }
 
 DEFAULT_SUBTASK_INSTRUCTION = {
@@ -76,6 +76,11 @@ def _get_goal_predicate_results(env) -> list[dict]:
     return results
 
 
+def _jsonl_append(path: pathlib.Path, record: dict) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def _parse_int_list(value: str) -> list[int]:
     if not value.strip():
         return []
@@ -123,6 +128,121 @@ def _settle_env(env, steps: int) -> None:
     for _ in range(steps):
         env.step(LIBERO_DUMMY_ACTION)
     _sync_env_after_state_change(env)
+
+
+def _robot_indices(robot, attr: str) -> list[int]:
+    return [int(x) for x in (getattr(robot, attr, []) or [])]
+
+
+def _capture_robot_state(env) -> dict:
+    robot = env.env.robots[0]
+    arm_qpos_idx = _robot_indices(robot, "_ref_joint_pos_indexes")
+    arm_qvel_idx = _robot_indices(robot, "_ref_joint_vel_indexes")
+    gripper_qpos_idx = _robot_indices(robot, "_ref_gripper_joint_pos_indexes")
+    gripper_qvel_idx = _robot_indices(robot, "_ref_gripper_joint_vel_indexes")
+    arm_ctrl_idx = _robot_indices(robot, "_ref_joint_actuator_indexes")
+    gripper_ctrl_idx = _robot_indices(robot, "_ref_joint_gripper_actuator_indexes")
+    return {
+        "arm_qpos_idx": arm_qpos_idx,
+        "arm_qpos": env.env.sim.data.qpos[arm_qpos_idx].copy().tolist(),
+        "arm_qvel_idx": arm_qvel_idx,
+        "arm_qvel": env.env.sim.data.qvel[arm_qvel_idx].copy().tolist(),
+        "gripper_qpos_idx": gripper_qpos_idx,
+        "gripper_qpos": env.env.sim.data.qpos[gripper_qpos_idx].copy().tolist(),
+        "gripper_qvel_idx": gripper_qvel_idx,
+        "gripper_qvel": env.env.sim.data.qvel[gripper_qvel_idx].copy().tolist(),
+        "arm_ctrl_idx": arm_ctrl_idx,
+        "arm_ctrl": env.env.sim.data.ctrl[arm_ctrl_idx].copy().tolist(),
+        "gripper_ctrl_idx": gripper_ctrl_idx,
+        "gripper_ctrl": env.env.sim.data.ctrl[gripper_ctrl_idx].copy().tolist(),
+    }
+
+
+def _capture_obs_images(obs) -> dict[str, np.ndarray]:
+    return {
+        "agentview": np.ascontiguousarray(obs["agentview_image"][::-1, ::-1]),
+        "wrist": np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1]),
+    }
+
+
+def _save_robot_state_images(
+    *,
+    image_dir: pathlib.Path,
+    task_id: int,
+    first_goal_idx: int,
+    episode_idx: int,
+    step: int,
+    images: dict[str, np.ndarray],
+) -> dict[str, str]:
+    image_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"task{task_id}_goal{first_goal_idx}_episode{episode_idx}_step{step}"
+    paths = {}
+    for view_name, image in images.items():
+        filename = f"{prefix}_{view_name}.png"
+        imageio.imwrite(image_dir / filename, np.asarray(image))
+        paths[view_name] = str(pathlib.Path(image_dir.name) / filename)
+    return paths
+
+
+def _apply_robot_state(env, robot_state: dict) -> None:
+    for key, data_name in [
+        ("arm_qpos", "qpos"),
+        ("arm_qvel", "qvel"),
+        ("gripper_qpos", "qpos"),
+        ("gripper_qvel", "qvel"),
+        ("arm_ctrl", "ctrl"),
+        ("gripper_ctrl", "ctrl"),
+    ]:
+        idx = robot_state.get(f"{key}_idx", [])
+        values = robot_state.get(key, [])
+        if not idx:
+            continue
+        getattr(env.env.sim.data, data_name)[idx] = np.asarray(values)
+    _sync_env_after_state_change(env)
+
+
+def _load_robot_state_bank(path: pathlib.Path) -> dict[tuple[int, int], list[dict]]:
+    bank = defaultdict(list)
+    if not path.exists():
+        return bank
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if not record.get("success", True):
+                continue
+            bank[(int(record["task_id"]), int(record["first_goal_idx"]))].append(record)
+    return bank
+
+
+def _select_robot_state_from_bank(
+    bank: dict[tuple[int, int], list[dict]],
+    task_id: int,
+    first_goal_idx: int,
+    episode_idx: int,
+) -> dict | None:
+    candidates = bank.get((task_id, first_goal_idx), [])
+    if not candidates:
+        return None
+    return candidates[episode_idx % len(candidates)]
+
+
+def _robot_state_info_for_json(robot_state_info: dict | None) -> dict | None:
+    if robot_state_info is None:
+        return None
+    result = {k: v for k, v in robot_state_info.items() if k not in {"images", "robot_state"}}
+    if "robot_state" in robot_state_info:
+        result["robot_state"] = robot_state_info["robot_state"]
+    if isinstance(robot_state_info.get("images"), dict):
+        image_info = {}
+        for key, value in robot_state_info["images"].items():
+            if isinstance(value, np.ndarray):
+                image_info[key] = f"array{tuple(value.shape)}"
+            else:
+                image_info[key] = value
+        result["images"] = image_info
+    return result
 
 
 def _set_object_at_target(env, state, settle_steps: int) -> dict:
@@ -220,6 +340,42 @@ def _apply_oracle_goal_predicate(env, goal_idx: int, settle_steps: int) -> dict:
     }
 
 
+def _predict_delta_action(client_model, obs, task_description: str, step: int) -> np.ndarray:
+    img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+    wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
+    state = np.concatenate(
+        (
+            obs["robot0_eef_pos"],
+            _quat2axisangle(obs["robot0_eef_quat"]),
+            obs["robot0_gripper_qpos"],
+        )
+    )
+    observation = {
+        "observation.primary": np.expand_dims(img, axis=0),
+        "observation.wrist_image": np.expand_dims(wrist_img, axis=0),
+        "observation.state": np.expand_dims(state, axis=0),
+        "instruction": [str(task_description)],
+    }
+    example_dict = {
+        "image": [observation["observation.primary"][0], observation["observation.wrist_image"][0]],
+        "lang": observation["instruction"][0],
+    }
+
+    response = client_model.step(example=example_dict, step=step)
+    raw_action = response["raw_action"]
+    world_vector_delta = np.asarray(raw_action.get("world_vector"), dtype=np.float32).reshape(-1)
+    rotation_delta = np.asarray(raw_action.get("rotation_delta"), dtype=np.float32).reshape(-1)
+    open_gripper = np.asarray(raw_action.get("open_gripper"), dtype=np.float32).reshape(-1)
+    gripper = _binarize_gripper_open(open_gripper)
+
+    if not (world_vector_delta.size == 3 and rotation_delta.size == 3 and open_gripper.size == 1):
+        raise ValueError(
+            f"Invalid action sizes: world_vector={world_vector_delta.shape}, "
+            f"rotation_delta={rotation_delta.shape}, gripper={gripper.shape}"
+        )
+    return np.concatenate([world_vector_delta, rotation_delta, gripper], axis=0)
+
+
 def _get_libero_env(task, resolution, seed):
     task_description = task.language
     task_bddl_file = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
@@ -271,40 +427,9 @@ def _rollout_episode(
             continue
 
         img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
-        wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
         replay_images.append(img)
 
-        state = np.concatenate(
-            (
-                obs["robot0_eef_pos"],
-                _quat2axisangle(obs["robot0_eef_quat"]),
-                obs["robot0_gripper_qpos"],
-            )
-        )
-        observation = {
-            "observation.primary": np.expand_dims(img, axis=0),
-            "observation.wrist_image": np.expand_dims(wrist_img, axis=0),
-            "observation.state": np.expand_dims(state, axis=0),
-            "instruction": [str(task_description)],
-        }
-        example_dict = {
-            "image": [observation["observation.primary"][0], observation["observation.wrist_image"][0]],
-            "lang": observation["instruction"][0],
-        }
-
-        response = client_model.step(example=example_dict, step=step)
-        raw_action = response["raw_action"]
-        world_vector_delta = np.asarray(raw_action.get("world_vector"), dtype=np.float32).reshape(-1)
-        rotation_delta = np.asarray(raw_action.get("rotation_delta"), dtype=np.float32).reshape(-1)
-        open_gripper = np.asarray(raw_action.get("open_gripper"), dtype=np.float32).reshape(-1)
-        gripper = _binarize_gripper_open(open_gripper)
-
-        if not (world_vector_delta.size == 3 and rotation_delta.size == 3 and open_gripper.size == 1):
-            raise ValueError(
-                f"Invalid action sizes: world_vector={world_vector_delta.shape}, "
-                f"rotation_delta={rotation_delta.shape}, gripper={gripper.shape}"
-            )
-        delta_action = np.concatenate([world_vector_delta, rotation_delta, gripper], axis=0)
+        delta_action = _predict_delta_action(client_model, obs, task_description, step)
         full_actions.append(delta_action)
 
         obs, reward, done, info = env.step(delta_action.tolist())
@@ -314,6 +439,78 @@ def _rollout_episode(
         step += 1
 
     return bool(done), replay_images, full_actions
+
+
+def _rollout_until_predicate(
+    *,
+    env,
+    client_model,
+    task_description: str,
+    initial_obs,
+    predicate_state,
+    max_steps: int,
+    num_steps_wait: int,
+) -> dict:
+    client_model.reset(task_description=task_description)
+    obs = initial_obs
+    t = 0
+    step = 0
+
+    while t < max_steps + num_steps_wait:
+        if t < num_steps_wait:
+            obs, _, _, _ = env.step(LIBERO_DUMMY_ACTION)
+            t += 1
+            continue
+
+        if env.env._eval_predicate(predicate_state):
+            return {
+                "success": True,
+                "steps": step,
+                "robot_state": _capture_robot_state(env),
+                "images": _capture_obs_images(obs),
+            }
+
+        delta_action = _predict_delta_action(client_model, obs, task_description, step)
+        obs, _, done, _ = env.step(delta_action.tolist())
+        step += 1
+        t += 1
+        if env.env._eval_predicate(predicate_state):
+            return {
+                "success": True,
+                "steps": step,
+                "robot_state": _capture_robot_state(env),
+                "images": _capture_obs_images(obs),
+            }
+        if done:
+            break
+
+    return {"success": False, "steps": step, "robot_state": None, "images": None}
+
+
+def _make_robot_state_bank_record(
+    *,
+    args: "Args",
+    task_id: int,
+    episode_idx: int,
+    first_goal_idx: int,
+    predicate,
+    original_instruction: str,
+    rollout_info: dict,
+    image_paths: dict[str, str] | None,
+) -> dict:
+    return {
+        "task_suite": args.task_suite_name,
+        "task_id": task_id,
+        "episode_idx": episode_idx,
+        "first_goal_idx": first_goal_idx,
+        "predicate": _format_goal_predicate(predicate),
+        "instruction": original_instruction,
+        "source": "model_rollout",
+        "success": bool(rollout_info["success"]),
+        "steps": int(rollout_info["steps"]),
+        "robot_state": rollout_info["robot_state"],
+        "images": image_paths or {},
+    }
 
 
 @dataclasses.dataclass
@@ -334,6 +531,8 @@ class Args:
     unnorm_key: str | None = None
     first_goal_indices: str = ""
     subtask_instructions: str = ""
+    use_first_goal_robot_state: bool = True
+    robot_state_bank_path: str = ""
 
 
 def _safe_path_segment(value: str) -> str:
@@ -369,6 +568,12 @@ def _default_video_out_path(
     return pathlib.Path(eval_root_dir) / task_suite_name / run_name / ckpt_name / "phase_reset" / timestamp
 
 
+def _default_robot_state_bank_path(output_dir: pathlib.Path) -> pathlib.Path:
+    if output_dir.name:
+        return output_dir.parent / "robot_state_bank.jsonl"
+    return output_dir / "robot_state_bank.jsonl"
+
+
 def eval_libero_phase_reset(args: Args) -> None:
     logging.info(f"Arguments: {json.dumps(dataclasses.asdict(args), indent=4, ensure_ascii=False)}")
     np.random.seed(args.seed)
@@ -394,9 +599,17 @@ def eval_libero_phase_reset(args: Args) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     results_jsonl_path = output_dir / "phase_reset_results.jsonl"
     results_jsonl_path.write_text("", encoding="utf-8")
+    robot_state_bank_path = pathlib.Path(args.robot_state_bank_path) if args.robot_state_bank_path else _default_robot_state_bank_path(output_dir)
+    robot_state_bank_path.parent.mkdir(parents=True, exist_ok=True)
+    robot_state_image_dir = robot_state_bank_path.parent / "robot_state_bank_images"
 
     client_model = ModelClient(host=args.host, port=args.port, unnorm_key=args.unnorm_key)
     aggregate = defaultdict(lambda: {"episodes": 0, "successes": 0, "subtask_sum": 0.0})
+    first_goal_robot_state_cache = {}
+    robot_state_bank = _load_robot_state_bank(robot_state_bank_path)
+    logging.info(f"Robot state bank path: {robot_state_bank_path}")
+    if robot_state_bank:
+        logging.info(f"Loaded robot state bank entries for keys: {sorted(robot_state_bank.keys())}")
 
     for task_id in tqdm.tqdm(task_ids, desc="tasks"):
         task = task_suite.get_task(task_id)
@@ -418,12 +631,122 @@ def eval_libero_phase_reset(args: Args) -> None:
                 env.reset()
                 obs = env.set_init_state(initial_states[episode_idx])
                 oracle_info = None
+                robot_state_info = None
                 instruction = original_instruction
 
+                if condition == "collect_robot_state":
+                    rollout_info = _rollout_until_predicate(
+                        env=env,
+                        client_model=client_model,
+                        task_description=original_instruction,
+                        initial_obs=obs,
+                        predicate_state=goal_state[first_goal_idx],
+                        max_steps=max_steps,
+                        num_steps_wait=args.num_steps_wait,
+                    )
+                    image_paths = None
+                    if rollout_info["success"] and rollout_info["images"] is not None:
+                        image_paths = _save_robot_state_images(
+                            image_dir=robot_state_image_dir,
+                            task_id=task_id,
+                            first_goal_idx=first_goal_idx,
+                            episode_idx=episode_idx,
+                            step=rollout_info["steps"],
+                            images=rollout_info["images"],
+                        )
+                    record = _make_robot_state_bank_record(
+                        args=args,
+                        task_id=task_id,
+                        episode_idx=episode_idx,
+                        first_goal_idx=first_goal_idx,
+                        predicate=goal_state[first_goal_idx],
+                        original_instruction=original_instruction,
+                        rollout_info=rollout_info,
+                        image_paths=image_paths,
+                    )
+                    _jsonl_append(robot_state_bank_path, record)
+                    if record["success"]:
+                        robot_state_bank[(task_id, first_goal_idx)].append(record)
+                    result = {
+                        **{k: v for k, v in record.items() if k != "robot_state"},
+                        "condition": condition,
+                        "robot_state_saved": bool(record["success"]),
+                        "robot_state_bank_path": str(robot_state_bank_path),
+                    }
+                    _jsonl_append(results_jsonl_path, result)
+                    logging.info(
+                        f"task={task_id} condition={condition} episode={episode_idx} "
+                        f"success={record['success']} steps={record['steps']} "
+                        f"bank={robot_state_bank_path}"
+                    )
+                    continue
+
                 if condition in {"c2", "c3"}:
+                    if args.use_first_goal_robot_state:
+                        bank_record = _select_robot_state_from_bank(
+                            robot_state_bank,
+                            task_id=task_id,
+                            first_goal_idx=first_goal_idx,
+                            episode_idx=episode_idx,
+                        )
+                        if bank_record is not None:
+                            robot_state_info = {
+                                "success": True,
+                                "source": "robot_state_bank",
+                                "bank_path": str(robot_state_bank_path),
+                                "bank_episode_idx": bank_record["episode_idx"],
+                                "bank_steps": bank_record["steps"],
+                                "images": bank_record.get("images", {}),
+                                "robot_state": bank_record["robot_state"],
+                            }
+                        else:
+                            cache_key = (task_id, episode_idx, first_goal_idx)
+                            robot_state_info = first_goal_robot_state_cache.get(cache_key)
+                            if robot_state_info is None:
+                                robot_state_info = _rollout_until_predicate(
+                                    env=env,
+                                    client_model=client_model,
+                                    task_description=original_instruction,
+                                    initial_obs=obs,
+                                    predicate_state=goal_state[first_goal_idx],
+                                    max_steps=max_steps,
+                                    num_steps_wait=args.num_steps_wait,
+                                )
+                                robot_state_info["source"] = "online_model_rollout"
+                                first_goal_robot_state_cache[cache_key] = robot_state_info
+                        if not robot_state_info["success"]:
+                            logging.warning(
+                                "First-goal robot state not found: "
+                                f"task={task_id} episode={episode_idx} goal_idx={first_goal_idx}"
+                            )
+                            subtask_results = _get_goal_predicate_results(env)
+                            result = {
+                                "task_suite": args.task_suite_name,
+                                "task_id": task_id,
+                                "condition": condition,
+                                "episode_idx": episode_idx,
+                                "original_instruction": original_instruction,
+                                "instruction": instruction,
+                                "first_goal_idx": first_goal_idx,
+                                "oracle_info": None,
+                                "robot_state_info": _robot_state_info_for_json(robot_state_info),
+                                "oracle_failed": True,
+                                "episode_success": False,
+                                "subtask_success_rate": 0.0,
+                                "subtasks": subtask_results,
+                                "video": None,
+                            }
+                            _jsonl_append(results_jsonl_path, result)
+                            continue
+
                     oracle_info = _apply_oracle_goal_predicate(env, first_goal_idx, args.oracle_settle_steps)
+                    if args.use_first_goal_robot_state:
+                        _apply_robot_state(env, robot_state_info["robot_state"])
+                        oracle_info["success_after_robot_state"] = bool(env.env._eval_predicate(goal_state[first_goal_idx]))
+                    else:
+                        oracle_info["success_after_robot_state"] = oracle_info["success_after"]
                     obs = env.env._get_observations()
-                    if not oracle_info["success_after"]:
+                    if not oracle_info["success_after_robot_state"]:
                         logging.warning(f"Oracle predicate not satisfied: {oracle_info}")
                         subtask_results = _get_goal_predicate_results(env)
                         result = {
@@ -435,14 +758,14 @@ def eval_libero_phase_reset(args: Args) -> None:
                             "instruction": instruction,
                             "first_goal_idx": first_goal_idx,
                             "oracle_info": oracle_info,
+                            "robot_state_info": _robot_state_info_for_json(robot_state_info),
                             "oracle_failed": True,
                             "episode_success": False,
                             "subtask_success_rate": 0.0,
                             "subtasks": subtask_results,
                             "video": None,
                         }
-                        with results_jsonl_path.open("a", encoding="utf-8") as f:
-                            f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                        _jsonl_append(results_jsonl_path, result)
                         continue
                     if condition == "c3":
                         instruction = subtask_instruction
@@ -479,13 +802,13 @@ def eval_libero_phase_reset(args: Args) -> None:
                     "instruction": instruction,
                     "first_goal_idx": first_goal_idx,
                     "oracle_info": oracle_info,
+                    "robot_state_info": _robot_state_info_for_json(robot_state_info),
                     "episode_success": done,
                     "subtask_success_rate": subtask_success_rate,
                     "subtasks": subtask_results,
                     "video": video_name if replay_images else None,
                 }
-                with results_jsonl_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                _jsonl_append(results_jsonl_path, result)
 
                 key = (task_id, condition)
                 aggregate[key]["episodes"] += 1
@@ -507,6 +830,7 @@ def eval_libero_phase_reset(args: Args) -> None:
             f"({stats['successes']}/{stats['episodes']})"
         )
     logging.info(f"Phase-reset details saved to: {results_jsonl_path}")
+    logging.info(f"Robot state bank saved/loaded at: {robot_state_bank_path}")
 
 
 def start_debugpy_once():
