@@ -105,24 +105,8 @@ def build_param_lr_groups(model, cfg):
     lr_cfg = cfg.trainer.learning_rate
     base_lr = lr_cfg.get("base", 1e-4)  # default base learning rate
 
-    freeze_modules = cfg.trainer.get("freeze_modules", "")
-    if not isinstance(freeze_modules, str):
-        freeze_modules = ""
-    freeze_patterns = [p.strip() for p in freeze_modules.split(",") if p.strip()]
-
     used_params = set()
-    frozen_params = set()
     param_groups = []
-
-    for freeze_path in freeze_patterns:
-        module = model
-        try:
-            for attr in freeze_path.split("."):
-                module = getattr(module, attr)
-            frozen_params.update(id(p) for p in module.parameters())
-        except AttributeError:
-            print(f"⚠️ freeze module path does not exist: {freeze_path}")
-            continue
 
     for module_name, lr in lr_cfg.items():
         if module_name == "base":
@@ -133,7 +117,7 @@ def build_param_lr_groups(model, cfg):
             for attr in module_name.split("."):
                 module = getattr(module, attr)
             # filter out frozen parameters
-            params = [p for p in module.parameters() if id(p) not in frozen_params]
+            params = [p for p in module.parameters() if p.requires_grad]
             if params:  # only add param group if there are trainable parameters
                 param_groups.append({"params": params, "lr": lr, "name": module_name})
                 used_params.update(id(p) for p in params)
@@ -141,7 +125,7 @@ def build_param_lr_groups(model, cfg):
             ReferenceError(f"⚠️ module path `{module_name}` not found in vla")
 
     # assign base learning rate to the remaining unused parameters (exclude frozen ones)
-    other_params = [p for p in model.parameters() if id(p) not in used_params and id(p) not in frozen_params]
+    other_params = [p for p in model.parameters() if p.requires_grad and id(p) not in used_params]
     if other_params:
         param_groups.append({"params": other_params, "lr": base_lr, "name": "base"})
 
@@ -189,6 +173,88 @@ import torch.distributed as dist
 
 class TrainerUtils:
     @staticmethod
+    def _split_module_paths(module_paths) -> list[str]:
+        if not module_paths or not isinstance(module_paths, str):
+            return []
+        return [p.strip() for p in module_paths.split(",") if p.strip()]
+
+    @staticmethod
+    def _resolve_module_path(model, path: str):
+        module = model
+        for attr in path.split("."):
+            module = getattr(module, attr)
+        return module
+
+    @staticmethod
+    def _set_module_trainable(model, path: str, trainable: bool) -> bool:
+        try:
+            module = TrainerUtils._resolve_module_path(model, path)
+        except AttributeError:
+            action = "unfreeze" if trainable else "freeze"
+            print(f"⚠️ module path does not exist, cannot {action}: {path}")
+            return False
+        for param in module.parameters():
+            param.requires_grad = trainable
+        return True
+
+    @staticmethod
+    def _find_llm_layers(model, explicit_path: str = ""):
+        candidates = []
+        if explicit_path:
+            candidates.append(explicit_path)
+        candidates.extend(
+            [
+                "qwen_vl_interface.model.model.language_model.layers",
+                "qwen_vl_interface.model.language_model.layers",
+                "qwen_vl_interface.model.model.layers",
+                "qwen_vl_interface.model.language_model.model.layers",
+            ]
+        )
+
+        for path in candidates:
+            try:
+                layers = TrainerUtils._resolve_module_path(model, path)
+            except AttributeError:
+                continue
+            if hasattr(layers, "__len__") and hasattr(layers, "__getitem__"):
+                return path, layers
+        return None, None
+
+    @staticmethod
+    def configure_trainable_parameters(model, cfg=None):
+        trainer_cfg = getattr(cfg, "trainer", None) if cfg is not None else None
+        if trainer_cfg is None:
+            return model
+
+        freeze_modules = trainer_cfg.get("freeze_modules", "")
+        unfreeze_modules = trainer_cfg.get("unfreeze_modules", "")
+        unfreeze_llm_top_layers = int(trainer_cfg.get("unfreeze_llm_top_layers", 0) or 0)
+        unfreeze_llm_layers_path = trainer_cfg.get("unfreeze_llm_layers_path", "")
+
+        model = TrainerUtils.freeze_backbones(model, freeze_modules=freeze_modules)
+
+        unfrozen = []
+        for path in TrainerUtils._split_module_paths(unfreeze_modules):
+            if TrainerUtils._set_module_trainable(model, path, True):
+                unfrozen.append(path)
+
+        if unfreeze_llm_top_layers > 0:
+            layers_path, layers = TrainerUtils._find_llm_layers(model, unfreeze_llm_layers_path)
+            if layers is None:
+                print("⚠️ cannot find LLM layers for top-layer unfreezing")
+            else:
+                num_layers = len(layers)
+                start = max(0, num_layers - unfreeze_llm_top_layers)
+                for layer_idx in range(start, num_layers):
+                    for param in layers[layer_idx].parameters():
+                        param.requires_grad = True
+                unfrozen.append(f"{layers_path}[{start}:{num_layers}]")
+
+        if _dist_rank() == 0:
+            print(f"🔓 Unfrozen modules/layers: {unfrozen}")
+        return model
+
+    @staticmethod
     def freeze_backbones(model, freeze_modules=""):
         """
         directly freeze the specified submodules based on the relative module path list (patterns), no longer recursively find all submodule names:
@@ -209,24 +275,9 @@ class TrainerUtils:
         print("#"*30)
         print(freeze_modules)
         if freeze_modules and type(freeze_modules) == str:
-            # split and remove whitespace
-            patterns = [p.strip() for p in freeze_modules.split(",") if p.strip()] if freeze_modules else []
-
-            for path in patterns:
-                # split the "relative path" by dots, for example "action_model.net" → ["action_model", "net"]
-                attrs = path.split(".")
-                module = model
-                try:
-                    for attr in attrs:
-                        module = getattr(module, attr)
-                    # if the module is successfully get, freeze it and its all submodule parameters
-                    for param in module.parameters():
-                        param.requires_grad = False
+            for path in TrainerUtils._split_module_paths(freeze_modules):
+                if TrainerUtils._set_module_trainable(model, path, False):
                     frozen.append(path)
-                except AttributeError:
-                    # if the attribute does not exist, skip and print warning
-                    print(f"⚠️ module path does not exist, cannot freeze: {path}")
-                    continue
 
         # accelerator.wait_for_everyone()  # synchronize when distributed training
         if _dist_rank() == 0:

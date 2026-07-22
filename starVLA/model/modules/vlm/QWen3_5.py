@@ -58,6 +58,7 @@ class _QWen3_5_VL_Interface(nn.Module):
         qwenvl_config = config.framework.get("qwenvl", {})
         model_id = qwenvl_config.get("base_vlm", "Qwen/Qwen3.5-VL-4B-Instruct")
         attn_implementation = qwenvl_config.get("attn_implementation", "sdpa")
+        enable_grad_ckpt = bool(qwenvl_config.get("enable_gradient_checkpointing", False))
         # Fallback to sdpa if flash_attention_2 is requested but flash_attn is not installed
         if attn_implementation == "flash_attention_2":
             if not has_flash_attn():
@@ -71,6 +72,18 @@ class _QWen3_5_VL_Interface(nn.Module):
         )
         processor = AutoProcessor.from_pretrained(model_id)
         processor.tokenizer.padding_side = "left"
+
+        if enable_grad_ckpt:
+            try:
+                model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+                if hasattr(model, "enable_input_require_grads"):
+                    model.enable_input_require_grads()
+                model.config.use_cache = False
+                print("[Qwen3.5] gradient_checkpointing ENABLED (use_reentrant=False)", flush=True)
+            except Exception as e:
+                print(f"[Qwen3.5] failed to enable gradient_checkpointing: {e}", flush=True)
 
         self.model = model
         self.processor = processor
@@ -92,10 +105,16 @@ class _QWen3_5_VL_Interface(nn.Module):
         Forward pass delegating to underlying Qwen3.5-VL backbone.
         """
 
+        kwargs.setdefault("use_cache", False)
+        kwargs.setdefault("logits_to_keep", 1)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            outputs = self.model(
-                **kwargs,
-            )
+            try:
+                outputs = self.model(**kwargs)
+            except TypeError as e:
+                if "logits_to_keep" not in str(e):
+                    raise
+                kwargs.pop("logits_to_keep", None)
+                outputs = self.model(**kwargs)
 
         return outputs
 

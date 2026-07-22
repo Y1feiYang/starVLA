@@ -247,6 +247,7 @@ wandb/*
 !docs/model_zoo.md
 !docs/starVLA_guideline.md
 !docs/WM4A.md
+!experiments/libero_composition/*.md
 
 
 logs/*
@@ -255,3 +256,9 @@ bar
 code
 examples/simBenchmarks/LIBERO/eval_files/auto_eval_scripts/run_all_libero_untested.sh
 starVLA/model/framework/VLM4A/QwenGR00T_v2.py
+experiments/libero_composition/.deps*/
+experiments/libero_composition/configs/paths.local.yaml
+/outputs/
+/task_plan.md
+/findings.md
+/progress.md

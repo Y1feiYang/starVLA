@@ -141,6 +141,14 @@ class PolicyServerWrapper:
         Returns:
             ``{"actions": np.ndarray[B, T, D]}`` -- un-normalized.
         """
+        seed = kwargs.pop("seed", None)
+        if seed is not None:
+            seed = int(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
         effective_key = unnorm_key if unnorm_key is not None else self._default_unnorm_key
         if effective_key is None:
             if len(self._available_unnorm_keys) == 1:

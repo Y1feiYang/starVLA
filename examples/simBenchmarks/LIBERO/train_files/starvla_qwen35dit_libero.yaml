@@ -11,6 +11,7 @@ framework:
   qwenvl:
     base_vlm: /media/liang/12T/shared/models/Qwen3.5-4B
     attn_implementation: flash_attention_2
+    enable_gradient_checkpointing: false
   layer_qformer:
     qformer_start_layer: 20
     qformer_end_layer: 32
@@ -54,6 +55,9 @@ trainer:
   scheduler_specific_kwargs:
     min_lr: 1.0e-06
   freeze_modules: qwen_vl_interface
+  unfreeze_modules: ''
+  unfreeze_llm_top_layers: 0
+  unfreeze_llm_layers_path: ''
   loss_scale:
     vla: 1.0
   max_grad_norm: 1.0

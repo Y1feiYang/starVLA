@@ -1,0 +1,9 @@
+gr00t_root: /path/to/starVLA
+libero_root: /path/to/LIBERO
+model_root: /path/to/StarVLA-checkpoint
+checkpoint_path: /path/to/StarVLA-checkpoint/checkpoints/model.pt
+exp_root: /path/to/starVLA/experiments/libero_composition
+output_root: /path/to/starVLA/outputs/libero_composition
+libero_config_path: /path/to/LIBERO/libero
+python: /path/to/LIBERO/python
+server_python: /path/to/StarVLA/python

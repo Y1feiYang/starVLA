@@ -49,6 +49,75 @@ def _get_goal_predicate_results(env) -> list[dict]:
     return results
 
 
+def _format_rate(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{100.0 * value:.1f}%"
+
+
+def _write_eval_summary_table(subtask_jsonl_path: pathlib.Path) -> pathlib.Path:
+    records = []
+    with subtask_jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                records.append(json.loads(line))
+
+    groups = defaultdict(list)
+    for record in records:
+        groups[(int(record["task_id"]), record.get("task_description", ""))].append(record)
+
+    rows = []
+    total_successes = 0
+    total_episodes = 0
+    total_subtask_sum = 0.0
+    for (task_id, task_description), items in sorted(groups.items()):
+        successes = sum(int(bool(item.get("episode_success", False))) for item in items)
+        subtask_sum = sum(float(item.get("subtask_success_rate", 0.0)) for item in items)
+        total_successes += successes
+        total_episodes += len(items)
+        total_subtask_sum += subtask_sum
+        rows.append(
+            {
+                "task_id": task_id,
+                "task": task_description,
+                "episodes": len(items),
+                "successes": successes,
+                "episode_sr": successes / len(items) if items else None,
+                "subtask_sr": subtask_sum / len(items) if items else None,
+            }
+        )
+
+    table_path = subtask_jsonl_path.parent / "eval_summary_table.md"
+    lines = [
+        "# LIBERO Eval Summary Table",
+        "",
+        f"Source: `{subtask_jsonl_path.name}`",
+        "",
+        "| Task | Episodes | Episode Success | Episode SR | Subtask SR | Task Description |",
+        "|---:|---:|---:|---:|---:|---|",
+    ]
+    for row in rows:
+        lines.append(
+            f"| {row['task_id']} | {row['episodes']} | {row['successes']}/{row['episodes']} | "
+            f"{_format_rate(row['episode_sr'])} | {_format_rate(row['subtask_sr'])} | {row['task']} |"
+        )
+    if total_episodes:
+        lines.extend(
+            [
+                "",
+                "## Overall",
+                "",
+                "| Episodes | Episode Success | Episode SR | Subtask SR |",
+                "|---:|---:|---:|---:|",
+                f"| {total_episodes} | {total_successes}/{total_episodes} | "
+                f"{_format_rate(total_successes / total_episodes)} | "
+                f"{_format_rate(total_subtask_sum / total_episodes)} |",
+            ]
+        )
+    table_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return table_path
+
+
 @dataclasses.dataclass
 class Args:
     host: str = "127.0.0.1"
@@ -305,7 +374,9 @@ def eval_libero(args: Args) -> None:
             f"Total subtask success rate [{key}]: "
             f"{stats['successes'] / stats['episodes']:.3f} ({stats['successes']}/{stats['episodes']})"
         )
+    summary_table_path = _write_eval_summary_table(subtask_jsonl_path)
     logging.info(f"Subtask trial details saved to: {subtask_jsonl_path}")
+    logging.info(f"Eval summary table saved to: {summary_table_path}")
 
 
 def _get_libero_env(task, resolution, seed):

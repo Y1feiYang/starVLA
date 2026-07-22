@@ -36,6 +36,48 @@ DEFAULT_SUBTASK_INSTRUCTION = {
     9: "close the microwave",
 }
 
+CONDITION_ALIASES = {
+    "c1": "full_rollout",
+    "full_rollout": "full_rollout",
+    "full_task_rollout": "full_rollout",
+    "c2": "oracle_long",
+    "oracle_long": "oracle_long",
+    "object_oracle_long": "object_oracle_long",
+    "strict_oracle_long": "strict_oracle_long",
+    "c3": "oracle_subtask",
+    "oracle_subtask": "oracle_subtask",
+    "object_oracle_subtask": "object_oracle_subtask",
+    "strict_oracle_subtask": "strict_oracle_subtask",
+    "collect_robot_state": "collect_first_goal_state",
+    "collect_first_goal_state": "collect_first_goal_state",
+}
+
+ORACLE_CONDITIONS = {
+    "oracle_long",
+    "oracle_subtask",
+    "object_oracle_long",
+    "object_oracle_subtask",
+    "strict_oracle_long",
+    "strict_oracle_subtask",
+}
+SUBTASK_INSTRUCTION_CONDITIONS = {
+    "oracle_subtask",
+    "object_oracle_subtask",
+    "strict_oracle_subtask",
+}
+STRICT_ROBOT_STATE_CONDITIONS = {"strict_oracle_long", "strict_oracle_subtask"}
+OBJECT_ONLY_CONDITIONS = {"object_oracle_long", "object_oracle_subtask"}
+
+
+def _normalize_condition_name(value: str) -> str:
+    key = value.strip().lower().replace("-", "_")
+    if key not in CONDITION_ALIASES:
+        raise ValueError(
+            f"Unknown condition: {value}. Supported names: "
+            f"{', '.join(sorted(CONDITION_ALIASES))}"
+        )
+    return CONDITION_ALIASES[key]
+
 
 def _binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
     arr = np.asarray(open_val, dtype=np.float32).reshape(-1)
@@ -81,6 +123,80 @@ def _jsonl_append(path: pathlib.Path, record: dict) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _format_rate(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{100.0 * value:.1f}%"
+
+
+def _write_phase_reset_summary_table(results_jsonl_path: pathlib.Path) -> pathlib.Path:
+    records = []
+    with results_jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                records.append(json.loads(line))
+
+    groups = defaultdict(list)
+    for record in records:
+        if record.get("condition") == "collect_first_goal_state":
+            continue
+        groups[(int(record["task_id"]), record["condition"])].append(record)
+
+    condition_order = {
+        "full_rollout": 0,
+        "object_oracle_long": 1,
+        "object_oracle_subtask": 2,
+        "oracle_long": 3,
+        "oracle_subtask": 4,
+        "strict_oracle_long": 5,
+        "strict_oracle_subtask": 6,
+    }
+
+    rows = []
+    for (task_id, condition), items in sorted(
+        groups.items(),
+        key=lambda item: (item[0][0], condition_order.get(item[0][1], 99), item[0][1]),
+    ):
+        valid = [item for item in items if not item.get("oracle_failed", False)]
+        oracle_failed = len(items) - len(valid)
+        successes = sum(int(bool(item.get("episode_success", False))) for item in valid)
+        subtask_sum = sum(float(item.get("subtask_success_rate", 0.0)) for item in valid)
+        episode_sr = successes / len(valid) if valid else None
+        subtask_sr = subtask_sum / len(valid) if valid else None
+        rows.append(
+            {
+                "task_id": task_id,
+                "condition": condition,
+                "trials": len(items),
+                "valid": len(valid),
+                "oracle_failed": oracle_failed,
+                "successes": successes,
+                "episode_sr": episode_sr,
+                "subtask_sr": subtask_sr,
+            }
+        )
+
+    table_path = results_jsonl_path.parent / "phase_reset_summary_table.md"
+    lines = [
+        "# Phase-Reset Summary Table",
+        "",
+        f"Source: `{results_jsonl_path.name}`",
+        "",
+        "`Valid` excludes `oracle_failed` trials. Episode SR and Subtask SR are computed over valid trials only.",
+        "",
+        "| Task | Condition | Trials | Valid | Oracle Failed | Episode Success | Episode SR | Subtask SR |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in rows:
+        lines.append(
+            f"| {row['task_id']} | {row['condition']} | {row['trials']} | {row['valid']} | "
+            f"{row['oracle_failed']} | {row['successes']}/{row['valid']} | "
+            f"{_format_rate(row['episode_sr'])} | {_format_rate(row['subtask_sr'])} |"
+        )
+    table_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return table_path
+
+
 def _parse_int_list(value: str) -> list[int]:
     if not value.strip():
         return []
@@ -90,7 +206,7 @@ def _parse_int_list(value: str) -> list[int]:
 def _parse_str_list(value: str) -> list[str]:
     if not value.strip():
         return []
-    return [x.strip().lower() for x in value.split(",") if x.strip()]
+    return [_normalize_condition_name(x) for x in value.split(",") if x.strip()]
 
 
 def _parse_task_int_map(value: str) -> dict[int, int]:
@@ -520,7 +636,7 @@ class Args:
     pretrained_path: str = ""
     task_suite_name: str = "libero_10"
     task_ids: str = "4,8,3"
-    conditions: str = "c1,c2,c3"
+    conditions: str = "full_rollout,strict_oracle_long,strict_oracle_subtask"
     num_steps_wait: int = 10
     oracle_settle_steps: int = 20
     num_trials_per_condition: int = 5
@@ -619,8 +735,9 @@ def eval_libero_phase_reset(args: Args) -> None:
         first_goal_idx = first_goal_indices.get(task_id, 0)
         if first_goal_idx < 0 or first_goal_idx >= len(goal_state):
             raise ValueError(f"Invalid first_goal_idx={first_goal_idx} for task_id={task_id}, goals={goal_state}")
-        subtask_instruction = subtask_instructions.get(task_id)
-        if "c3" in conditions and not subtask_instruction:
+        has_subtask_instruction = task_id in subtask_instructions
+        subtask_instruction = subtask_instructions.get(task_id, "")
+        if any(condition in SUBTASK_INSTRUCTION_CONDITIONS for condition in conditions) and not has_subtask_instruction:
             raise ValueError(
                 f"No subtask instruction for task_id={task_id}. "
                 f"Provide --args.subtask-instructions '{task_id}:your instruction'."
@@ -634,7 +751,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                 robot_state_info = None
                 instruction = original_instruction
 
-                if condition == "collect_robot_state":
+                if condition == "collect_first_goal_state":
                     rollout_info = _rollout_until_predicate(
                         env=env,
                         client_model=client_model,
@@ -670,6 +787,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                     result = {
                         **{k: v for k, v in record.items() if k != "robot_state"},
                         "condition": condition,
+                        "legacy_condition": "collect_robot_state",
                         "robot_state_saved": bool(record["success"]),
                         "robot_state_bank_path": str(robot_state_bank_path),
                     }
@@ -681,8 +799,15 @@ def eval_libero_phase_reset(args: Args) -> None:
                     )
                     continue
 
-                if condition in {"c2", "c3"}:
-                    if args.use_first_goal_robot_state:
+                if condition in ORACLE_CONDITIONS:
+                    if condition in STRICT_ROBOT_STATE_CONDITIONS:
+                        use_robot_state = True
+                    elif condition in OBJECT_ONLY_CONDITIONS:
+                        use_robot_state = False
+                    else:
+                        use_robot_state = bool(args.use_first_goal_robot_state)
+
+                    if use_robot_state:
                         bank_record = _select_robot_state_from_bank(
                             robot_state_bank,
                             task_id=task_id,
@@ -724,6 +849,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                                 "task_suite": args.task_suite_name,
                                 "task_id": task_id,
                                 "condition": condition,
+                                "legacy_condition": None,
                                 "episode_idx": episode_idx,
                                 "original_instruction": original_instruction,
                                 "instruction": instruction,
@@ -740,7 +866,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                             continue
 
                     oracle_info = _apply_oracle_goal_predicate(env, first_goal_idx, args.oracle_settle_steps)
-                    if args.use_first_goal_robot_state:
+                    if use_robot_state:
                         _apply_robot_state(env, robot_state_info["robot_state"])
                         oracle_info["success_after_robot_state"] = bool(env.env._eval_predicate(goal_state[first_goal_idx]))
                     else:
@@ -753,6 +879,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                             "task_suite": args.task_suite_name,
                             "task_id": task_id,
                             "condition": condition,
+                            "legacy_condition": None,
                             "episode_idx": episode_idx,
                             "original_instruction": original_instruction,
                             "instruction": instruction,
@@ -767,9 +894,9 @@ def eval_libero_phase_reset(args: Args) -> None:
                         }
                         _jsonl_append(results_jsonl_path, result)
                         continue
-                    if condition == "c3":
+                    if condition in SUBTASK_INSTRUCTION_CONDITIONS:
                         instruction = subtask_instruction
-                elif condition != "c1":
+                elif condition != "full_rollout":
                     raise ValueError(f"Unknown condition: {condition}")
 
                 done, replay_images, full_actions = _rollout_episode(
@@ -778,7 +905,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                     task_description=instruction,
                     initial_obs=obs,
                     max_steps=max_steps,
-                    num_steps_wait=0 if condition in {"c2", "c3"} else args.num_steps_wait,
+                    num_steps_wait=0 if condition in ORACLE_CONDITIONS else args.num_steps_wait,
                 )
                 subtask_results = _get_goal_predicate_results(env)
                 subtask_success_rate = (
@@ -797,6 +924,7 @@ def eval_libero_phase_reset(args: Args) -> None:
                     "task_suite": args.task_suite_name,
                     "task_id": task_id,
                     "condition": condition,
+                    "legacy_condition": None,
                     "episode_idx": episode_idx,
                     "original_instruction": original_instruction,
                     "instruction": instruction,
@@ -829,7 +957,9 @@ def eval_libero_phase_reset(args: Args) -> None:
             f"subtask_sr={stats['subtask_sum'] / stats['episodes']:.3f} "
             f"({stats['successes']}/{stats['episodes']})"
         )
+    summary_table_path = _write_phase_reset_summary_table(results_jsonl_path)
     logging.info(f"Phase-reset details saved to: {results_jsonl_path}")
+    logging.info(f"Phase-reset summary table saved to: {summary_table_path}")
     logging.info(f"Robot state bank saved/loaded at: {robot_state_bank_path}")
 
 

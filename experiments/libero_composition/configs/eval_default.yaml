@@ -1,0 +1,13 @@
+suite: libero_goal
+single_task_horizon: 720
+n_action_steps: 8
+hold_steps: 1
+c1_final_hold_steps: 10
+initial_state_count: 20
+camera_height: 256
+camera_width: 256
+video_fps: 20
+video_stride: 2
+seed: 0
+server_host: 127.0.0.1
+server_port: 5556
