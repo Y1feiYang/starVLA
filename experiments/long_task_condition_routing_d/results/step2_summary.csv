@@ -1,0 +1,9 @@
+condition,variant,task,routing_mode,include_current_end_marker,episodes,successes,success_rate,mean_steps,teacher_action_mse,action_chunk_cosine,first_action_mae,visible_tokens,vision_tokens,current_body_tokens,current_end_tokens
+C1_task8,C1,task8,vision_current_compact,false,20,3,0.15,650.85,0.030241,0.706284,0.110259,169,162,7,0
+C1_task7,C1,task7,vision_current_compact,false,20,0,0.00,720.00,0.015367,0.844627,0.066217,167,162,5,0
+C2_task8,C2,task8,vision_current_compact,true,20,2,0.10,677.30,0.027003,0.750152,0.097126,173,162,7,4
+C2_task7,C2,task7,vision_current_compact,true,20,0,0.00,720.00,0.016664,0.872460,0.066672,171,162,5,4
+C3_task8,C3,task8,vision_current_masked,false,20,2,0.10,675.80,0.028632,0.696057,0.106159,169,162,7,0
+C3_task7,C3,task7,vision_current_masked,false,20,0,0.00,720.00,0.014893,0.860975,0.064607,167,162,5,0
+C4_task8,C4,task8,vision_current_masked,true,20,3,0.15,648.70,0.030828,0.709658,0.111282,173,162,7,4
+C4_task7,C4,task7,vision_current_masked,true,20,0,0.00,720.00,0.016783,0.883095,0.067218,171,162,5,4

@@ -33,6 +33,7 @@ IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework.VLM4A.condition_routing import (
+    condition_token_counts,
     resolve_image_token_id,
     select_action_condition,
 )
@@ -128,6 +129,7 @@ class QwenGR00TDefaultConfig:
             "mode": "full",
             "current_start": "<CURRENT_TASK>",
             "current_end": "</CURRENT_TASK>",
+            "include_current_end_marker": True,
             "strict": True,
         }
     )
@@ -178,12 +180,20 @@ class Qwen_GR00T(baseframework):
         self.action_horizon = int(self.config.framework.action_model.action_horizon)
         routing = self.config.framework.condition_routing
         self.condition_routing_mode = str(routing.get("mode", "full"))
-        if self.condition_routing_mode not in {"full", "vision_current"}:
+        if self.condition_routing_mode not in {
+            "full",
+            "vision_current",
+            "vision_current_compact",
+            "vision_current_masked",
+        }:
             raise ValueError(
                 f"Unsupported condition_routing.mode={self.condition_routing_mode!r}"
             )
         self.current_task_start = str(routing.get("current_start", "<CURRENT_TASK>"))
         self.current_task_end = str(routing.get("current_end", "</CURRENT_TASK>"))
+        self.include_current_end_marker = bool(
+            routing.get("include_current_end_marker", True)
+        )
         self.condition_routing_strict = bool(routing.get("strict", True))
         self.image_token_id = resolve_image_token_id(
             self.qwen_vl_interface.model.config,
@@ -191,13 +201,37 @@ class Qwen_GR00T(baseframework):
             fallback=151655,
         )
         logger.info(
-            "QwenGR00T condition routing: mode=%s image_token_id=%d markers=(%r, %r) strict=%s",
+            "QwenGR00T condition routing: mode=%s image_token_id=%d markers=(%r, %r) include_end=%s strict=%s",
             self.condition_routing_mode,
             self.image_token_id,
             self.current_task_start,
             self.current_task_end,
+            self.include_current_end_marker,
             self.condition_routing_strict,
         )
+
+    def _resolve_condition_routing(
+        self,
+        mode: str | None,
+        include_current_end_marker: bool | None,
+    ) -> tuple[str, bool]:
+        selected_mode = self.condition_routing_mode if mode is None else str(mode)
+        if selected_mode not in {
+            "full",
+            "vision_current",
+            "vision_current_compact",
+            "vision_current_masked",
+        }:
+            raise ValueError(f"Unsupported condition_routing.mode={selected_mode!r}")
+        if include_current_end_marker is None:
+            selected_include_end = (
+                False
+                if selected_mode == "vision_current"
+                else self.include_current_end_marker
+            )
+        else:
+            selected_include_end = bool(include_current_end_marker)
+        return selected_mode, selected_include_end
 
     def _action_condition(
         self,
@@ -206,8 +240,12 @@ class Qwen_GR00T(baseframework):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         mode: str | None = None,
+        include_current_end_marker: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        selected_mode = self.condition_routing_mode if mode is None else str(mode)
+        selected_mode, selected_include_end = self._resolve_condition_routing(
+            mode,
+            include_current_end_marker,
+        )
         return select_action_condition(
             mode=selected_mode,
             input_ids=qwen_inputs.get("input_ids"),
@@ -217,6 +255,7 @@ class Qwen_GR00T(baseframework):
             image_token_id=self.image_token_id,
             current_start=self.current_task_start,
             current_end=self.current_task_end,
+            include_current_end_marker=selected_include_end,
             strict=self.condition_routing_strict,
         )
 
@@ -249,6 +288,9 @@ class Qwen_GR00T(baseframework):
             hidden_states=last_hidden,
             attention_mask=backbone_attention_mask,
             mode=kwargs.pop("condition_routing_mode", None),
+            include_current_end_marker=kwargs.pop(
+                "condition_routing_include_current_end_marker", None
+            ),
         )
 
         # Step 4: Action Expert Forward and Loss
@@ -323,12 +365,56 @@ class Qwen_GR00T(baseframework):
 
             # last_hidden_state: [B, seq_len, H]
             last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
+        requested_mode = kwargs.pop("condition_routing_mode", None)
+        requested_include_end = kwargs.pop(
+            "condition_routing_include_current_end_marker", None
+        )
+        selected_mode, selected_include_end = self._resolve_condition_routing(
+            requested_mode,
+            requested_include_end,
+        )
+        return_routing_diagnostics = bool(
+            kwargs.pop("return_condition_routing_diagnostics", False)
+        )
+        original_attention_mask = backbone_attention_mask
         last_hidden, backbone_attention_mask = self._action_condition(
             qwen_inputs=qwen_inputs,
             hidden_states=last_hidden,
             attention_mask=backbone_attention_mask,
-            mode=kwargs.pop("condition_routing_mode", None),
+            mode=selected_mode,
+            include_current_end_marker=selected_include_end,
         )
+
+        routing_diagnostics = None
+        if return_routing_diagnostics:
+            if selected_mode == "full":
+                routing_diagnostics = [
+                    {
+                        "sequence_length": int(qwen_inputs["input_ids"].shape[1]),
+                        "valid_tokens": int(mask.sum().item()),
+                        "visible_tokens": int(mask.sum().item()),
+                        "vision_tokens": int(
+                            (
+                                qwen_inputs["input_ids"][index].eq(self.image_token_id)
+                                & mask
+                            ).sum().item()
+                        ),
+                        "current_body_tokens": 0,
+                        "current_end_tokens": 0,
+                    }
+                    for index, mask in enumerate(original_attention_mask.bool())
+                ]
+            else:
+                routing_diagnostics = condition_token_counts(
+                    input_ids=qwen_inputs["input_ids"],
+                    attention_mask=original_attention_mask,
+                    tokenizer=self.qwen_vl_interface.processor.tokenizer,
+                    image_token_id=self.image_token_id,
+                    include_current_end_marker=selected_include_end,
+                    current_start=self.current_task_start,
+                    current_end=self.current_task_end,
+                    strict=self.condition_routing_strict,
+                )
 
         state = (
             torch.from_numpy(np.array(state)).to(last_hidden.device, dtype=last_hidden.dtype)
@@ -343,7 +429,10 @@ class Qwen_GR00T(baseframework):
             )  # (B, chunk_len, action_dim)
 
         normalized_actions = pred_actions.detach().cpu().numpy()
-        return {"normalized_actions": normalized_actions}
+        result = {"normalized_actions": normalized_actions}
+        if routing_diagnostics is not None:
+            result["routing_diagnostics"] = routing_diagnostics
+        return result
 
 
 if __name__ == "__main__":

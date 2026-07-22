@@ -193,6 +193,17 @@ DiTConfig = {
 }
 
 
+@dataclass(frozen=True)
+class FlowMatchingInputs:
+    """Random flow condition shared by teacher and student in one train step."""
+
+    noise: torch.Tensor
+    time: torch.Tensor
+    noisy_trajectory: torch.Tensor
+    target_velocity: torch.Tensor
+    discretized_time: torch.Tensor
+
+
 class FlowmatchingActionHead(nn.Module):
     def __init__(
         self,
@@ -309,8 +320,46 @@ class FlowmatchingActionHead(nn.Module):
     def prepare_input(self, batch: dict) -> BatchFeature:
         return BatchFeature(data=batch)
 
+    def sample_flow_matching_inputs(self, actions: torch.Tensor) -> FlowMatchingInputs:
+        noise = torch.randn_like(actions)
+        time = self.sample_time(
+            actions.shape[0], device=actions.device, dtype=actions.dtype
+        )[:, None, None]
+        return FlowMatchingInputs(
+            noise=noise,
+            time=time,
+            noisy_trajectory=(1 - time) * noise + time * actions,
+            target_velocity=actions - noise,
+            discretized_time=(time[:, 0, 0] * self.num_timestep_buckets).long(),
+        )
+
+    @staticmethod
+    def _validate_flow_matching_inputs(
+        actions: torch.Tensor,
+        flow_inputs: FlowMatchingInputs,
+    ) -> None:
+        for name in ("noise", "noisy_trajectory", "target_velocity"):
+            tensor = getattr(flow_inputs, name)
+            if tensor.shape != actions.shape:
+                raise ValueError(
+                    f"flow_inputs.{name} shape {tuple(tensor.shape)} does not match "
+                    f"actions {tuple(actions.shape)}"
+                )
+            if tensor.device != actions.device:
+                raise ValueError(f"flow_inputs.{name} must be on {actions.device}")
+        if flow_inputs.time.shape != (actions.shape[0], 1, 1):
+            raise ValueError("flow_inputs.time must have shape [B,1,1]")
+        if flow_inputs.discretized_time.shape != (actions.shape[0],):
+            raise ValueError("flow_inputs.discretized_time must have shape [B]")
+
     def forward(
-        self, vl_embs: torch.Tensor, actions: torch.Tensor, state: torch.Tensor = None, encoder_attention_mask=None
+        self,
+        vl_embs: torch.Tensor,
+        actions: torch.Tensor,
+        state: torch.Tensor = None,
+        encoder_attention_mask=None,
+        flow_matching_inputs: FlowMatchingInputs | None = None,
+        return_outputs: bool = False,
     ):
         """
         vl_embs: shape (B, seq_length, feature_dim)
@@ -318,17 +367,12 @@ class FlowmatchingActionHead(nn.Module):
         """
         device = vl_embs.device
 
-        # Embed noised action trajectory.
-        noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
-        t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
-        t = t[:, None, None]  # shape (B,1,1) for broadcast
-
-        noisy_trajectory = (1 - t) * noise + t * actions
-        velocity = actions - noise
-
-        # Convert (continuous) t -> discrete if needed
-        t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
-        action_features = self.action_encoder(noisy_trajectory, t_discretized)
+        flow_inputs = flow_matching_inputs or self.sample_flow_matching_inputs(actions)
+        self._validate_flow_matching_inputs(actions, flow_inputs)
+        action_features = self.action_encoder(
+            flow_inputs.noisy_trajectory,
+            flow_inputs.discretized_time,
+        )
 
         # embed state
         state_features = self.state_encoder(state) if state is not None else None
@@ -352,14 +396,21 @@ class FlowmatchingActionHead(nn.Module):
             hidden_states=sa_embs,
             encoder_hidden_states=vl_embs,
             encoder_attention_mask=encoder_attention_mask,
-            timestep=t_discretized,
+            timestep=flow_inputs.discretized_time,
             return_all_hidden_states=False,  # NOTE (YL): not using flare now
         )
         pred = self.action_decoder(model_output)
         pred_actions = pred[:, -actions.shape[1] :]
 
         # Slice out only the action portion of pred and target.
-        loss = ((pred_actions - velocity) ** 2).mean()
+        loss = ((pred_actions - flow_inputs.target_velocity) ** 2).mean()
+        if return_outputs:
+            return {
+                "loss": loss,
+                "pred_velocity": pred_actions,
+                "target_velocity": flow_inputs.target_velocity,
+                "flow_matching_inputs": flow_inputs,
+            }
         return loss
 
     @torch.no_grad()

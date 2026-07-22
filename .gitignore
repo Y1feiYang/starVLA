@@ -249,6 +249,9 @@ wandb/*
 !docs/WM4A.md
 !experiments/libero_composition/*.md
 !experiments/long_task_condition_routing_v1/*.md
+!experiments/long_task_condition_routing_d/*.md
+!experiments/long_task_condition_routing_d/results/
+!experiments/long_task_condition_routing_d/results/*.csv
 
 
 logs/*

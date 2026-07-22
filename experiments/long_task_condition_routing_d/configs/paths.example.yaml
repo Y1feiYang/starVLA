@@ -1,0 +1,9 @@
+starvla_root: /path/to/starVLA
+libero_root: /path/to/LIBERO
+checkpoint_path: /path/to/steps_30000_pytorch_model.pt
+bddl_file: /path/to/goal_bowl_plate_then_stove.bddl
+init_states_root: /path/to/validated/init_states
+output_root: /path/to/starVLA/outputs/long_task_condition_routing_d
+libero_config_path: /path/to/LIBERO/libero
+evaluator_python: /path/to/libero/python
+server_python: /path/to/starvla/python

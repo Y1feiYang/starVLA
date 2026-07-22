@@ -167,4 +167,7 @@ class PolicyServerWrapper:
             [proc.unapply_actions(normalized[b]) for b in range(normalized.shape[0])],
             axis=0,
         )
-        return {"actions": unnorm}
+        result = {"actions": unnorm}
+        if "routing_diagnostics" in out:
+            result["routing_diagnostics"] = out["routing_diagnostics"]
+        return result
