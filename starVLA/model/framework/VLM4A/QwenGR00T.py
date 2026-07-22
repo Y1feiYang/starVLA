@@ -32,6 +32,10 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.model.framework.VLM4A.condition_routing import (
+    resolve_image_token_id,
+    select_action_condition,
+)
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -119,6 +123,15 @@ class QwenGR00TDefaultConfig:
         }
     )
 
+    condition_routing: dict = field(
+        default_factory=lambda: {
+            "mode": "full",
+            "current_start": "<CURRENT_TASK>",
+            "current_end": "</CURRENT_TASK>",
+            "strict": True,
+        }
+    )
+
     # # === Training precision flag === This is unnecessary, unused parameter
     # reduce_in_full_precision: bool = True
 
@@ -163,6 +176,49 @@ class Qwen_GR00T(baseframework):
         # are normalised upstream by `share_tools.apply_config_compat`, so we
         # only ever read `action_horizon` here.
         self.action_horizon = int(self.config.framework.action_model.action_horizon)
+        routing = self.config.framework.condition_routing
+        self.condition_routing_mode = str(routing.get("mode", "full"))
+        if self.condition_routing_mode not in {"full", "vision_current"}:
+            raise ValueError(
+                f"Unsupported condition_routing.mode={self.condition_routing_mode!r}"
+            )
+        self.current_task_start = str(routing.get("current_start", "<CURRENT_TASK>"))
+        self.current_task_end = str(routing.get("current_end", "</CURRENT_TASK>"))
+        self.condition_routing_strict = bool(routing.get("strict", True))
+        self.image_token_id = resolve_image_token_id(
+            self.qwen_vl_interface.model.config,
+            self.qwen_vl_interface.processor.tokenizer,
+            fallback=151655,
+        )
+        logger.info(
+            "QwenGR00T condition routing: mode=%s image_token_id=%d markers=(%r, %r) strict=%s",
+            self.condition_routing_mode,
+            self.image_token_id,
+            self.current_task_start,
+            self.current_task_end,
+            self.condition_routing_strict,
+        )
+
+    def _action_condition(
+        self,
+        *,
+        qwen_inputs,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        mode: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        selected_mode = self.condition_routing_mode if mode is None else str(mode)
+        return select_action_condition(
+            mode=selected_mode,
+            input_ids=qwen_inputs.get("input_ids"),
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            tokenizer=self.qwen_vl_interface.processor.tokenizer,
+            image_token_id=self.image_token_id,
+            current_start=self.current_task_start,
+            current_end=self.current_task_end,
+            strict=self.condition_routing_strict,
+        )
 
     def forward(
         self,
@@ -188,6 +244,12 @@ class Qwen_GR00T(baseframework):
             )
             # last_hidden_state: [B, seq_len, H]
             last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
+        last_hidden, backbone_attention_mask = self._action_condition(
+            qwen_inputs=qwen_inputs,
+            hidden_states=last_hidden,
+            attention_mask=backbone_attention_mask,
+            mode=kwargs.pop("condition_routing_mode", None),
+        )
 
         # Step 4: Action Expert Forward and Loss
         with torch.autocast("cuda", dtype=torch.float32):
@@ -261,6 +323,12 @@ class Qwen_GR00T(baseframework):
 
             # last_hidden_state: [B, seq_len, H]
             last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
+        last_hidden, backbone_attention_mask = self._action_condition(
+            qwen_inputs=qwen_inputs,
+            hidden_states=last_hidden,
+            attention_mask=backbone_attention_mask,
+            mode=kwargs.pop("condition_routing_mode", None),
+        )
 
         state = (
             torch.from_numpy(np.array(state)).to(last_hidden.device, dtype=last_hidden.dtype)

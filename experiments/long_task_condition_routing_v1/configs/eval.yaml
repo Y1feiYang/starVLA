@@ -1,0 +1,10 @@
+single_task_horizon: 720
+composite_horizon: 1440
+n_action_steps: 8
+hold_steps: 3
+initial_state_count: 20
+seed: 0
+video_fps: 20
+video_stride: 2
+server_host: 127.0.0.1
+server_port: 5560
