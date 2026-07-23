@@ -37,6 +37,7 @@ from starVLA.model.framework.VLM4A.condition_routing import (
     resolve_image_token_id,
     select_action_condition,
 )
+from starVLA.model.framework.VLM4A.task_condition import select_task_body_batch
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -259,6 +260,79 @@ class Qwen_GR00T(baseframework):
             strict=self.condition_routing_strict,
         )
 
+    def encode_action_condition(
+        self,
+        *,
+        images,
+        instructions,
+        condition_source: str = "routing",
+        mode: str | None = None,
+        include_current_end_marker: bool | None = None,
+    ) -> dict:
+        """Encode the VLM condition consumed by the action head or cache.
+
+        ``condition_source='routing'`` preserves the existing full/compact/
+        masked behavior. ``condition_source='task_body'`` selects only the
+        original short task text using rendered character offsets mapped
+        through Qwen's image-token expansion.
+        """
+        qwen_inputs, prompt_metadata = (
+            self.qwen_vl_interface.build_qwenvl_inputs_with_prompt_metadata(
+                images=images,
+                instructions=instructions,
+            )
+        )
+        original_attention_mask = qwen_inputs.get("attention_mask", None)
+        if original_attention_mask is None:
+            original_attention_mask = torch.ones_like(
+                qwen_inputs["input_ids"], dtype=torch.bool
+            )
+        else:
+            original_attention_mask = original_attention_mask.to(dtype=torch.bool)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            outputs = self.qwen_vl_interface(
+                **qwen_inputs,
+                output_attentions=False,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+            original_hidden = outputs.hidden_states[-1]
+
+        if condition_source == "task_body":
+            hidden, mask, token_ids, selections = select_task_body_batch(
+                tokenizer=self.qwen_vl_interface.processor.tokenizer,
+                prompt_metadata=prompt_metadata,
+                input_ids=qwen_inputs["input_ids"],
+                attention_mask=original_attention_mask,
+                hidden_states=original_hidden,
+                image_token_id=self.image_token_id,
+            )
+        elif condition_source == "routing":
+            hidden, mask = self._action_condition(
+                qwen_inputs=qwen_inputs,
+                hidden_states=original_hidden,
+                attention_mask=original_attention_mask,
+                mode=mode,
+                include_current_end_marker=include_current_end_marker,
+            )
+            token_ids = None
+            selections = None
+        else:
+            raise ValueError(
+                f"Unsupported condition_source={condition_source!r}; "
+                "expected 'routing' or 'task_body'"
+            )
+        return {
+            "hidden_states": hidden,
+            "attention_mask": mask,
+            "token_ids": token_ids,
+            "selections": selections,
+            "qwen_inputs": qwen_inputs,
+            "prompt_metadata": prompt_metadata,
+            "original_hidden_states": original_hidden,
+            "original_attention_mask": original_attention_mask,
+        }
+
     def forward(
         self,
         examples: List[dict] = None,
@@ -271,27 +345,17 @@ class Qwen_GR00T(baseframework):
 
         state = [example["state"] for example in examples] if "state" in examples[0] else None  # [B, 1, state_dim]
 
-        # Step 1: QWenVL input format
-        qwen_inputs = self.qwen_vl_interface.build_qwenvl_inputs(images=batch_images, instructions=instructions)
-        backbone_attention_mask = qwen_inputs.get("attention_mask", None)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            qwenvl_outputs = self.qwen_vl_interface(
-                **qwen_inputs,
-                output_attentions=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-            # last_hidden_state: [B, seq_len, H]
-            last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
-        last_hidden, backbone_attention_mask = self._action_condition(
-            qwen_inputs=qwen_inputs,
-            hidden_states=last_hidden,
-            attention_mask=backbone_attention_mask,
+        encoded = self.encode_action_condition(
+            images=batch_images,
+            instructions=instructions,
+            condition_source="routing",
             mode=kwargs.pop("condition_routing_mode", None),
             include_current_end_marker=kwargs.pop(
                 "condition_routing_include_current_end_marker", None
             ),
         )
+        last_hidden = encoded["hidden_states"]
+        backbone_attention_mask = encoded["attention_mask"]
 
         # Step 4: Action Expert Forward and Loss
         with torch.autocast("cuda", dtype=torch.float32):
@@ -350,21 +414,6 @@ class Qwen_GR00T(baseframework):
         if train_obs_image_size:
             batch_images = resize_images(batch_images, target_size=train_obs_image_size)
 
-        # Step 1: QWenVL input format
-        qwen_inputs = self.qwen_vl_interface.build_qwenvl_inputs(images=batch_images, instructions=instructions)
-        backbone_attention_mask = qwen_inputs.get("attention_mask", None)
-        if backbone_attention_mask is not None:
-            backbone_attention_mask = backbone_attention_mask.to(dtype=torch.bool)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            qwenvl_outputs = self.qwen_vl_interface(
-                **qwen_inputs,
-                output_attentions=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-
-            # last_hidden_state: [B, seq_len, H]
-            last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
         requested_mode = kwargs.pop("condition_routing_mode", None)
         requested_include_end = kwargs.pop(
             "condition_routing_include_current_end_marker", None
@@ -376,14 +425,17 @@ class Qwen_GR00T(baseframework):
         return_routing_diagnostics = bool(
             kwargs.pop("return_condition_routing_diagnostics", False)
         )
-        original_attention_mask = backbone_attention_mask
-        last_hidden, backbone_attention_mask = self._action_condition(
-            qwen_inputs=qwen_inputs,
-            hidden_states=last_hidden,
-            attention_mask=backbone_attention_mask,
+        encoded = self.encode_action_condition(
+            images=batch_images,
+            instructions=instructions,
+            condition_source="routing",
             mode=selected_mode,
             include_current_end_marker=selected_include_end,
         )
+        qwen_inputs = encoded["qwen_inputs"]
+        original_attention_mask = encoded["original_attention_mask"]
+        last_hidden = encoded["hidden_states"]
+        backbone_attention_mask = encoded["attention_mask"]
 
         routing_diagnostics = None
         if return_routing_diagnostics:

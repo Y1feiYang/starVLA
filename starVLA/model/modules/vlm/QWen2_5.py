@@ -244,17 +244,46 @@ class _QWen_VL_Interface(nn.Module):
 
         """
 
+        batch_input, _ = self.build_qwenvl_inputs_with_prompt_metadata(
+            images=images,
+            instructions=instructions,
+            solutions=solutions,
+            **kwargs,
+        )
+        return batch_input
+
+    def build_qwenvl_inputs_with_prompt_metadata(
+        self, images, instructions, solutions=None, **kwargs
+    ):
+        """Build the normal Qwen inputs and expose exact rendered task spans.
+
+        The returned ``BatchFeature`` is produced by the same code path as
+        :meth:`build_qwenvl_inputs`.  Metadata is CPU-only text/offset
+        information and does not alter preprocessing.
+        """
         # Create messages: one message per sample
         messages = []
+        prompts = []
+        instruction_prompt_offsets = []
         assert len(images) == len(instructions), "Images and instructions must have the same length"
         for imgs, instruction in zip(images, instructions):
             content = [{"type": "image", "image": img} for img in imgs]
 
             if "CoT_prompt" in self.config.datasets.vla_data:  # If using a grounding prompt to task
                 CoT_prompt = self.config.datasets.vla_data.get("CoT_prompt", "")
-                prompt = CoT_prompt.replace("{instruction}", instruction)
+                if CoT_prompt.count("{instruction}") != 1:
+                    raise ValueError(
+                        "CoT_prompt must contain exactly one {instruction} placeholder"
+                    )
+                prompt_prefix, prompt_suffix = CoT_prompt.split(
+                    "{instruction}", maxsplit=1
+                )
+                prompt = prompt_prefix + instruction + prompt_suffix
+                instruction_prompt_offsets.append(len(prompt_prefix))
             else:
                 prompt = instruction
+                instruction_prompt_offsets.append(0)
+            prompts.append(prompt)
 
             content.append({"type": "text", "text": prompt})
             msg = [{"role": "user", "content": content}]
@@ -267,6 +296,25 @@ class _QWen_VL_Interface(nn.Module):
         # Prepare text prompts using processor
         # default process is json --> message --> texts --> input_ids
         texts = [self.processor.apply_chat_template(m, tokenize=False, add_generation_prompt=True) for m in messages]
+        prompt_metadata = []
+        for text, prompt, instruction, relative_start in zip(
+            texts, prompts, instructions, instruction_prompt_offsets
+        ):
+            prompt_start = text.find(prompt)
+            if prompt_start < 0:
+                raise ValueError("rendered chat template does not contain the prompt")
+            instruction_start = prompt_start + relative_start
+            prompt_metadata.append(
+                {
+                    "rendered_text": text,
+                    "prompt": prompt,
+                    "instruction": instruction,
+                    "instruction_char_span": (
+                        instruction_start,
+                        instruction_start + len(instruction),
+                    ),
+                }
+            )
 
         # image_inputs = list of PIL
         image_inputs, video_inputs = process_vision_info(messages)
@@ -299,7 +347,7 @@ class _QWen_VL_Interface(nn.Module):
             labels[labels == self.processor.tokenizer.pad_token_id] = -100  ## mask out pad tokens as well
             batch_input["labels"] = labels
 
-        return batch_input.to(self.model.device)
+        return batch_input.to(self.model.device), prompt_metadata
 
 
 if __name__ == "__main__":

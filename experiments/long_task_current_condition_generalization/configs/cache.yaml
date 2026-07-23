@@ -1,0 +1,17 @@
+dataset_root: /media/liang/12T/shared/datasets/libero_lerobot/libero_goal_no_noops_1.0.0_lerobot
+checkpoint_path: playground/Checkpoints/StarVLA/Qwen2.5-VL-GR00T-LIBERO-4in1/checkpoints/steps_30000_pytorch_model.pt
+base_vlm_path: playground/Pretrained_models/Qwen2.5-VL-3B-Instruct
+output_root: outputs/long_task_current_condition_generalization
+action_horizon: 8
+image_size: [224, 224]
+image_views: [primary_image, wrist_image]
+small_samples_per_task: 10
+shard_size: 1000
+batch_size: 4
+cache_dtype: bfloat16
+condition_source: task_body
+condition_layer: -1
+condition_space: qwen2_5_vl_last_hidden_pre_action_cross_attention
+condition_dim: 2048
+projected: false
+seed: 20260723
