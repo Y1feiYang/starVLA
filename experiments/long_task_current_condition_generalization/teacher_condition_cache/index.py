@@ -27,6 +27,18 @@ def _read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def make_libero_goal_sample_id(
+    task_index: int,
+    episode_index: int,
+    frame_index: int,
+) -> str:
+    """Build the stable join key shared by the index, cache and training data."""
+    return (
+        f"libero_goal/task_{int(task_index):02d}/"
+        f"episode_{int(episode_index):06d}/frame_{int(frame_index):06d}"
+    )
+
+
 def build_sample_index(dataset_root: str | Path, action_horizon: int = 8) -> list[dict]:
     """Return every frame with a complete future action chunk.
 
@@ -71,9 +83,10 @@ def build_sample_index(dataset_root: str | Path, action_horizon: int = 8) -> lis
             ),
         }
         for frame_index in range(valid_length):
-            sample_id = (
-                f"libero_goal/task_{task_index:02d}/"
-                f"episode_{episode_index:06d}/frame_{frame_index:06d}"
+            sample_id = make_libero_goal_sample_id(
+                task_index,
+                episode_index,
+                frame_index,
             )
             records.append(
                 {

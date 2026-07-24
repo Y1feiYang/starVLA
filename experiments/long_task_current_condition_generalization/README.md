@@ -6,6 +6,10 @@ Condition 的完整基础设施。它不包含学生训练。
 当前状态：全量49,046条缓存已完成并通过验收；50个shard、约1.41 GiB，
 `_SUCCESS`存在。详细结果见`RESULTS_FULL_SCALE.md`。
 
+后续训练如何按稳定 sample ID 连接原 LeRobot 数据、拼接 ragged Condition batch、
+计算 masked loss，以及现有训练器还需修改的边界，见
+`TEACHER_CACHE_TRAINING_USAGE.md`。
+
 ## 缓存内容
 
 每条记录包含：
@@ -28,9 +32,13 @@ hidden states 或随机增强结果。
 | `scripts/inspect_teacher_path.py` | 真实 checkpoint 链路和 shape 检查 |
 | `scripts/cache_teacher_conditions.py` | 冻结教师、原子分片缓存、resume和空间检查 |
 | `scripts/validate_teacher_cache.py` | 覆盖/decode/recompute/shape/prompt诊断 |
+| `scripts/check_training_cache.py` | 不加载模型/GPU的训练前缓存读取检查 |
 | `teacher_condition_cache/store.py` | manifest、`_SUCCESS`、LRU reader和batch padding |
+| `teacher_condition_cache/training.py` | LeRobot索引连接、训练collator和masked MSE |
 | `INSPECTION_REPORT.md` | 模型与数据链路检查结论 |
 | `RESULTS_SMALL_SCALE.md` | 100条小规模缓存结果 |
+| `RESULTS_FULL_SCALE.md` | 49,046条全量验收结果 |
+| `TEACHER_CACHE_TRAINING_USAGE.md` | 后续Student训练使用说明 |
 
 共享模型接口为
 `Qwen_GR00T.encode_action_condition(condition_source="task_body")`。训练 `forward()` 和

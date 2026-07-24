@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections import OrderedDict
+from collections.abc import KeysView
 from pathlib import Path
 
 import torch
@@ -158,6 +159,11 @@ class TeacherConditionReader:
 
     def __len__(self) -> int:
         return len(self._locations)
+
+    @property
+    def sample_ids(self) -> KeysView[str]:
+        """Return a read-only dynamic view of all stable IDs in the cache."""
+        return self._locations.keys()
 
     def _load_shard(self, shard_index: int) -> list[dict]:
         if shard_index in self._cache:
