@@ -3,6 +3,9 @@
 本目录实现冻结 StarVLA 短 prompt 教师、离线缓存 LIBERO-Goal 当前任务正文
 Condition 的完整基础设施。它不包含学生训练。
 
+当前状态：全量49,046条缓存已完成并通过验收；50个shard、约1.41 GiB，
+`_SUCCESS`存在。详细结果见`RESULTS_FULL_SCALE.md`。
+
 ## 缓存内容
 
 每条记录包含：
