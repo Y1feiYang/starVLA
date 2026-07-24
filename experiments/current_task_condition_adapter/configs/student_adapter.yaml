@@ -1,0 +1,5 @@
+framework:
+  current_task_adapter:
+    enabled: false
+    bottleneck_dim: 256
+    dropout: 0.0

@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
+from starVLA.model.checkpoint_compat import load_state_dict_with_adapter_compat
 from starVLA.model.framework.share_tools import dict_to_namespace, read_mode_config
 from starVLA.model.tools import FRAMEWORK_REGISTRY, FrameworkTools, auto_get_trainable_modules
 from starVLA.training.trainer_utils import initialize_overwatch
@@ -264,22 +265,15 @@ class baseframework(PreTrainedModel):
             model_state_dict = load_file(str(pretrained_checkpoint))
         else:
             model_state_dict = torch.load(pretrained_checkpoint, map_location="cpu")
-        # logger.info(f"Loading model weights from `{pretrained_checkpoint}`")
-        model_keys = set(FrameworkModel.state_dict().keys())
-        checkpoint_keys = set(model_state_dict.keys())
-        try:
-            FrameworkModel.load_state_dict(model_state_dict, strict=True)
-        except RuntimeError as e:
-            # must keep all keys matched
-            common_keys = model_keys.intersection(checkpoint_keys)
-            missing_keys = model_keys - common_keys
-            unexpected_keys = checkpoint_keys - common_keys
-            if missing_keys:
-                logger.warning(f"Missing keys in state_dict: {missing_keys}")
-            if unexpected_keys:
-                logger.warning(f"Unexpected keys in state_dict: {unexpected_keys}")
-
-            raise e
+        incompatible = load_state_dict_with_adapter_compat(
+            FrameworkModel,
+            model_state_dict,
+        )
+        if incompatible.missing_keys:
+            logger.warning(
+                "Old checkpoint has no current-task Adapter parameters; "
+                "using the zero-initialized Adapter."
+            )
 
         # **ensure model is on GPU**
         FrameworkModel = FrameworkModel

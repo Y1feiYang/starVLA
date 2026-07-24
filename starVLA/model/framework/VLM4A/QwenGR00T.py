@@ -39,6 +39,10 @@ from starVLA.model.framework.VLM4A.condition_routing import (
 )
 from starVLA.model.framework.VLM4A.task_condition import select_task_body_batch
 from starVLA.model.framework.share_tools import merge_framework_config
+from starVLA.model.modules.current_task_condition_adapter import (
+    CurrentTaskConditionAdapter,
+    normalize_sequence_mask,
+)
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
 from starVLA.model.tools import FRAMEWORK_REGISTRY
@@ -135,6 +139,14 @@ class QwenGR00TDefaultConfig:
         }
     )
 
+    current_task_adapter: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "bottleneck_dim": 256,
+            "dropout": 0.0,
+        }
+    )
+
     # # === Training precision flag === This is unnecessary, unused parameter
     # reduce_in_full_precision: bool = True
 
@@ -167,12 +179,33 @@ class Qwen_GR00T(baseframework):
         # Merge framework defaults with YAML config (YAML wins on conflicts)
         self.config = merge_framework_config(QwenGR00TDefaultConfig, config)
         self.qwen_vl_interface = get_vlm_model(config=self.config)
-        # align dims --> we should put them to config or no?
-        self.config.framework.action_model.diffusion_model_cfg.cross_attention_dim = (
+        self.vlm_condition_hidden_dim = int(
             self.qwen_vl_interface.model.config.hidden_size
+        )
+        self.config.framework.qwenvl.vl_hidden_dim = self.vlm_condition_hidden_dim
+        self.config.framework.action_model.diffusion_model_cfg.cross_attention_dim = (
+            self.vlm_condition_hidden_dim
         )
 
         self.action_model: FlowmatchingActionHead = get_action_model(config=self.config)
+        action_cross_attention_dim = int(
+            self.action_model.model.config.cross_attention_dim
+        )
+        if action_cross_attention_dim != self.vlm_condition_hidden_dim:
+            raise ValueError(
+                "VLM/action-head hidden dimension mismatch: "
+                f"{self.vlm_condition_hidden_dim} != {action_cross_attention_dim}"
+            )
+        adapter_config = self.config.framework.current_task_adapter
+        self.current_task_adapter_enabled = bool(
+            adapter_config.get("enabled", False)
+        )
+        self.current_task_adapter = CurrentTaskConditionAdapter(
+            hidden_dim=self.vlm_condition_hidden_dim,
+            bottleneck_dim=int(adapter_config.get("bottleneck_dim", 256)),
+            dropout=float(adapter_config.get("dropout", 0.0)),
+        )
+        self._current_task_adapter_debug_logged = False
 
         # `action_horizon` is the single source of truth for chunk length.
         # Legacy aliases (`future_action_window_size`, `past_action_window_size`)
@@ -209,6 +242,142 @@ class Qwen_GR00T(baseframework):
             self.current_task_end,
             self.include_current_end_marker,
             self.condition_routing_strict,
+        )
+        logger.info(
+            "QwenGR00T current-task adapter: enabled=%s hidden_dim=%d "
+            "bottleneck_dim=%d dropout=%s parameters=%d",
+            self.current_task_adapter_enabled,
+            self.current_task_adapter.hidden_dim,
+            self.current_task_adapter.bottleneck_dim,
+            self.current_task_adapter.dropout.p,
+            sum(parameter.numel() for parameter in self.current_task_adapter.parameters()),
+        )
+
+    def _prepare_action_head_condition(
+        self,
+        *,
+        raw_vlm_condition: torch.Tensor,
+        original_condition_mask: torch.Tensor | None,
+        valid_attention_mask: torch.Tensor | None,
+        current_task_mask: torch.Tensor | None,
+        action_condition_mask: torch.Tensor | None,
+        use_current_task_adapter: bool | None,
+        debug: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Apply the optional Adapter and external action-head mask."""
+        if raw_vlm_condition.ndim != 3:
+            raise ValueError("raw_vlm_condition must have shape [B,S,D]")
+        if raw_vlm_condition.shape[-1] != self.vlm_condition_hidden_dim:
+            raise ValueError(
+                "VLM/action-head condition hidden dimension mismatch: "
+                f"{raw_vlm_condition.shape[-1]} != {self.vlm_condition_hidden_dim}"
+            )
+        if valid_attention_mask is not None and tuple(
+            valid_attention_mask.shape
+        ) != tuple(raw_vlm_condition.shape[:2]):
+            if current_task_mask is not None or action_condition_mask is not None:
+                raise ValueError(
+                    "External final-sequence masks require an uncompressed "
+                    "full/masked condition route"
+                )
+            valid_attention_mask = None
+
+        adapter_enabled = (
+            self.current_task_adapter_enabled
+            if use_current_task_adapter is None
+            else bool(use_current_task_adapter)
+        )
+        normalized_current_mask = None
+        if current_task_mask is not None:
+            normalized_current_mask = normalize_sequence_mask(
+                current_task_mask,
+                sequence_shape=raw_vlm_condition.shape[:2],
+                device=raw_vlm_condition.device,
+                name="current_task_mask",
+                require_non_empty=adapter_enabled,
+                valid_attention_mask=valid_attention_mask,
+            )
+
+        if adapter_enabled and normalized_current_mask is not None:
+            adapted_vlm_condition = self.current_task_adapter(
+                raw_vlm_condition,
+                normalized_current_mask,
+            )
+        else:
+            adapted_vlm_condition = raw_vlm_condition
+
+        if action_condition_mask is not None:
+            effective_action_mask = normalize_sequence_mask(
+                action_condition_mask,
+                sequence_shape=raw_vlm_condition.shape[:2],
+                device=raw_vlm_condition.device,
+                name="action_condition_mask",
+                require_non_empty=True,
+                valid_attention_mask=valid_attention_mask,
+            )
+        else:
+            effective_action_mask = original_condition_mask
+
+        if debug and not self._current_task_adapter_debug_logged:
+            delta = adapted_vlm_condition - raw_vlm_condition
+            if normalized_current_mask is None:
+                selected_max = 0.0
+                non_selected_max = float(delta.abs().max().item())
+                current_counts = None
+            else:
+                selected = normalized_current_mask.unsqueeze(-1).expand_as(delta)
+                selected_max = (
+                    float(delta[selected].abs().max().item())
+                    if selected.any()
+                    else 0.0
+                )
+                non_selected_max = (
+                    float(delta[~selected].abs().max().item())
+                    if (~selected).any()
+                    else 0.0
+                )
+                current_counts = normalized_current_mask.sum(dim=1).tolist()
+                token_norms = delta.float().norm(dim=-1)
+                mask_float = normalized_current_mask.to(token_norms.dtype)
+                current_delta_norm = (
+                    (token_norms * mask_float).sum(dim=1)
+                    / mask_float.sum(dim=1).clamp_min(1.0)
+                ).tolist()
+            if normalized_current_mask is None:
+                current_delta_norm = None
+            action_counts = (
+                effective_action_mask.sum(dim=1).tolist()
+                if effective_action_mask is not None
+                else None
+            )
+            logger.info(
+                "CurrentTaskAdapter debug: raw=%s adapted=%s current_mask=%s "
+                "current_counts=%s action_mask=%s action_counts=%s "
+                "current_delta_norm=%s non_selected_max_diff=%.6g "
+                "selected_max_diff=%.6g parameters=%d",
+                tuple(raw_vlm_condition.shape),
+                tuple(adapted_vlm_condition.shape),
+                tuple(normalized_current_mask.shape)
+                if normalized_current_mask is not None
+                else None,
+                current_counts,
+                tuple(effective_action_mask.shape)
+                if effective_action_mask is not None
+                else None,
+                action_counts,
+                current_delta_norm,
+                non_selected_max,
+                selected_max,
+                sum(
+                    parameter.numel()
+                    for parameter in self.current_task_adapter.parameters()
+                ),
+            )
+            self._current_task_adapter_debug_logged = True
+        return (
+            adapted_vlm_condition,
+            effective_action_mask,
+            normalized_current_mask,
         )
 
     def _resolve_condition_routing(
@@ -336,6 +505,10 @@ class Qwen_GR00T(baseframework):
     def forward(
         self,
         examples: List[dict] = None,
+        current_task_mask: torch.Tensor | None = None,
+        action_condition_mask: torch.Tensor | None = None,
+        use_current_task_adapter: bool | None = None,
+        return_condition_outputs: bool = False,
         **kwargs,
     ) -> Tuple:
         """ """
@@ -354,8 +527,20 @@ class Qwen_GR00T(baseframework):
                 "condition_routing_include_current_end_marker", None
             ),
         )
-        last_hidden = encoded["hidden_states"]
-        backbone_attention_mask = encoded["attention_mask"]
+        raw_vlm_condition = encoded["hidden_states"]
+        (
+            last_hidden,
+            effective_action_mask,
+            normalized_current_mask,
+        ) = self._prepare_action_head_condition(
+            raw_vlm_condition=raw_vlm_condition,
+            original_condition_mask=encoded["attention_mask"],
+            valid_attention_mask=encoded["original_attention_mask"],
+            current_task_mask=current_task_mask,
+            action_condition_mask=action_condition_mask,
+            use_current_task_adapter=use_current_task_adapter,
+            debug=bool(kwargs.pop("debug_current_task_adapter", False)),
+        )
 
         # Step 4: Action Expert Forward and Loss
         with torch.autocast("cuda", dtype=torch.float32):
@@ -371,8 +556,9 @@ class Qwen_GR00T(baseframework):
             )
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
             last_hidden_repeated = last_hidden.repeat(repeated_diffusion_steps, 1, 1)
-            if backbone_attention_mask is not None:
-                backbone_attention_mask = backbone_attention_mask.repeat(repeated_diffusion_steps, 1).to(
+            repeated_action_mask = effective_action_mask
+            if repeated_action_mask is not None:
+                repeated_action_mask = repeated_action_mask.repeat(repeated_diffusion_steps, 1).to(
                     dtype=torch.bool
                 )
 
@@ -383,10 +569,20 @@ class Qwen_GR00T(baseframework):
 
             action_loss = self.action_model(
                 last_hidden_repeated, actions_target_repeated, state_repeated,
-                encoder_attention_mask=backbone_attention_mask,
+                encoder_attention_mask=repeated_action_mask,
             )  # (B, chunk_len, action_dim)
 
-        return {"action_loss": action_loss}
+        result = {"action_loss": action_loss}
+        if return_condition_outputs:
+            result.update(
+                {
+                    "raw_vlm_condition": raw_vlm_condition,
+                    "adapted_vlm_condition": last_hidden,
+                    "current_task_mask": normalized_current_mask,
+                    "action_condition_mask": effective_action_mask,
+                }
+            )
+        return result
 
     @torch.inference_mode()
     def predict_action(
@@ -425,6 +621,12 @@ class Qwen_GR00T(baseframework):
         return_routing_diagnostics = bool(
             kwargs.pop("return_condition_routing_diagnostics", False)
         )
+        current_task_mask = kwargs.pop("current_task_mask", None)
+        action_condition_mask = kwargs.pop("action_condition_mask", None)
+        use_current_task_adapter = kwargs.pop("use_current_task_adapter", None)
+        return_condition_outputs = bool(
+            kwargs.pop("return_condition_outputs", False)
+        )
         encoded = self.encode_action_condition(
             images=batch_images,
             instructions=instructions,
@@ -434,8 +636,20 @@ class Qwen_GR00T(baseframework):
         )
         qwen_inputs = encoded["qwen_inputs"]
         original_attention_mask = encoded["original_attention_mask"]
-        last_hidden = encoded["hidden_states"]
-        backbone_attention_mask = encoded["attention_mask"]
+        raw_vlm_condition = encoded["hidden_states"]
+        (
+            last_hidden,
+            backbone_attention_mask,
+            normalized_current_mask,
+        ) = self._prepare_action_head_condition(
+            raw_vlm_condition=raw_vlm_condition,
+            original_condition_mask=encoded["attention_mask"],
+            valid_attention_mask=encoded["original_attention_mask"],
+            current_task_mask=current_task_mask,
+            action_condition_mask=action_condition_mask,
+            use_current_task_adapter=use_current_task_adapter,
+            debug=bool(kwargs.pop("debug_current_task_adapter", False)),
+        )
 
         routing_diagnostics = None
         if return_routing_diagnostics:
@@ -484,6 +698,15 @@ class Qwen_GR00T(baseframework):
         result = {"normalized_actions": normalized_actions}
         if routing_diagnostics is not None:
             result["routing_diagnostics"] = routing_diagnostics
+        if return_condition_outputs:
+            result.update(
+                {
+                    "raw_vlm_condition": raw_vlm_condition,
+                    "adapted_vlm_condition": last_hidden,
+                    "current_task_mask": normalized_current_mask,
+                    "action_condition_mask": backbone_attention_mask,
+                }
+            )
         return result
 
 

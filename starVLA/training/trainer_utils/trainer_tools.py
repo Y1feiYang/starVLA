@@ -14,6 +14,7 @@ import torch.distributed as dist
 from transformers import get_scheduler
 
 from accelerate.logging import get_logger
+from starVLA.model.checkpoint_compat import load_state_dict_with_adapter_compat
 
 logger = get_logger(__name__)
 
@@ -347,9 +348,14 @@ class TrainerUtils:
                     print(f"❌ cannot find module path: {path}")
         else:  # full load
             try:
-                model.load_state_dict(checkpoint, strict=False)
+                incompatible = load_state_dict_with_adapter_compat(model, checkpoint)
                 if _dist_rank() == 0:
                     print("✅ loaded <full_model> model parameters")
+                    if incompatible.missing_keys:
+                        print(
+                            "ℹ️ old checkpoint has no current-task Adapter; "
+                            "using zero initialization"
+                        )
                 loaded_modules = ["<full_model>"]
             except Exception as e:
                 raise RuntimeError(f"❌ loading full model failed: {e}")

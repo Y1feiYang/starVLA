@@ -17,11 +17,12 @@ CURRENT task 正文 Condition。每条 Condition 是动作头实际 cross-attent
 - 全量索引与完整缓存；
 - 按 `sample_id` 的懒加载 reader；
 - 将 LeRobot 单数据集限制到49,046个有效帧并连接 Teacher 的 Dataset wrapper；
-- ragged Condition padding、attention mask 和 masked MSE；
+- ragged Condition padding、attention mask、Current-Task Adapter和两类对齐loss；
 - 一个不加载模型/GPU的训练前读取检查。
 
-当前代码尚未提供完整 Student 训练入口。现有 `train_starvla.py` 只计算 action loss，
-还需要按本文第6节接入 Student Condition 和联合 loss 后才能开始对齐训练。
+模型侧已经支持外部`current_task_mask`、`action_condition_mask`、Adapter和Condition
+中间结果，但尚未提供完整 Student 训练入口。现有 `train_starvla.py` 只计算action
+loss，还需要按本文第6节接入Student Prompt/Mask和联合loss后才能开始对齐训练。
 
 ## 2. 固定产物
 
@@ -183,35 +184,48 @@ teacher = batch["teacher"]
 
 output = model.forward(
     examples,
-    return_student_current_condition=True,  # 需要在QwenGR00T中新增
+    current_task_mask=current_task_mask,
+    action_condition_mask=action_condition_mask,
+    use_current_task_adapter=True,
+    return_condition_outputs=True,
 )
 action_loss = output["action_loss"]
-student_condition = output["student_current_condition"]
+student_full = output["adapted_vlm_condition"]
 
-from experiments.long_task_current_condition_generalization.teacher_condition_cache import (
-    masked_condition_mse,
+from starVLA.training.current_task_condition import (
+    pack_masked_sequence,
+    pooled_condition_loss,
 )
 
-condition_loss = masked_condition_mse(student_condition, teacher)
+student_current, student_mask = pack_masked_sequence(
+    student_full,
+    output["current_task_mask"],
+)
+condition_loss = pooled_condition_loss(
+    student_current,
+    student_mask,
+    teacher["conditions"],
+    teacher["attention_mask"],
+)
 total_loss = action_loss + condition_loss_weight * condition_loss
 ```
 
-`return_student_current_condition` 不是现有接口，实施时应让 `Qwen_GR00T` 从同一次
-Student VLM 前向中返回 routing 已选中的 CURRENT 正文 hidden；不要为了算对齐损失
-重复运行一次 VLM。
+`Qwen_GR00T`返回的是同一次Student VLM前向中的完整Condition；Adapter只修改
+`current_task_mask`位置，动作头只读取`action_condition_mask`位置，不会为了对齐loss
+重复运行VLM。
 
-第一版 `masked_condition_mse()` 采用相对 token 位置逐项对齐，并硬性要求 Student 和
-Teacher 均为 `[B,N_max,2048]`。当前十个任务两侧正文 token 数相同，但首 token ID
-因换行/前导空格上下文不同而不同，所以：
+当前同时提供`tokenwise_condition_loss()`和`pooled_condition_loss()`。十个任务两侧
+正文token数相同，但首token ID因换行/前导空格上下文不同而不同，所以：
 
-- 可以把相对位置 MSE 作为明确的第一版假设；
+- 当前缓存默认使用pooled模式；
+- tokenwise模式会强制检查两侧token IDs完全相同，当前诊断下会拒绝运行；
 - 不得声称两侧 token IDs 完全相同；
 - 不得静默 truncate、repeat 或错位配对；
-- shape 不同必须报错，再单独设计 pooling 或 token alignment 实验。
+- 若后续显式解决tokenization对齐，才可以切换tokenwise模式。
 
-loss 内部把 BF16 Teacher 和 Student 转成 FP32 后求 MSE；Teacher 保持只读、
-`requires_grad=False`。至少记录 `action_loss`、`condition_loss`、总 loss、
-有效 token 数和 condition shape。
+loss内部以FP32归一化后计算余弦距离；tokenwise额外使用小权重Smooth L1。Teacher会
+detach，保持只读、`requires_grad=False`。至少记录`action_loss`、
+`condition_loss`、总loss、有效token数、condition shape和Adapter delta norm。
 
 `condition_loss_weight` 及其 schedule 尚未由当前缓存实验确定。它属于新的训练实验
 超参数，应在启动训练前固定并写进配置，不能从全量缓存验收结果推导。
